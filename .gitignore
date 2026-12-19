@@ -1,19 +1,23 @@
-node_modules
-dist
-.env
-*.local
-.DS_Store
-
-# CitySmart local database
-data/*.db
-
-
+﻿node_modules/
+dist/
 .env
 .env.*
 !.env.example
+*.local
+.DS_Store
+
+# Python
 venv/
 .venv/
+backend-venv/
 __pycache__/
 *.pyc
-node_modules/
-dist/
+
+# Local database
+data/*.db
+
+# Temporary backups
+CITYSMART_*BACKUP*/
+*backup*
+*.bak
+*.old
