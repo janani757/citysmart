@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # 3D Digital Twin Traffic Simulator — Connaught Place, New Delhi
 
 A high-performance, stylized-realistic 3D digital-twin traffic simulator of Connaught Place (CP), New Delhi, built with **Vite + React + Three.js** (`@react-three/fiber`, `@react-three/drei`, and `@react-three/postprocessing`). 
@@ -75,3 +76,7 @@ To pull live speed data for Connaught Place:
 
 You can easily adjust the aesthetics or simulation settings in the configuration file:
 * **[src/config/constants.js](file:///e:/JARVIS/TWINCITY/src/config/constants.js)**: Modify bloom intensity, camera parameters, sun angles, vehicle speed limits, signal timers, and instance counts.
+=======
+# citysmart
+
+>>>>>>> 9168bbf05b14ee10c8670fef9854f2ff725fa4f0
