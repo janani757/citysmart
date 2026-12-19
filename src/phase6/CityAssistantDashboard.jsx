@@ -1,7 +1,7 @@
-﻿import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import useStore from "../store/useStore";
 
-const API = (import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
+const API = (import.meta.env.VITE_API_BASE_URL || "https://citysmart.onrender.com").replace(/\/$/, "");
 const STORAGE_KEY = "citysmart-ai-chat-v1";
 
 const prompts = [
@@ -177,15 +177,15 @@ export default function CityAssistantDashboard() {
       <div className="cs-ai-workspace">
         <aside className="cs-ai-side">
           <div className="cs-ai-side-title">CONVERSATION</div>
-          <button className="cs-ai-new" onClick={clearChat}>＋ New conversation</button>
+          <button className="cs-ai-new" onClick={clearChat}>+ New conversation</button>
 
           <div className="cs-ai-side-title cs-ai-cap-title">CAPABILITIES</div>
           {[
-            ["◈", "Traffic analysis", "Live feed when available"],
-            ["✚", "Emergency operations", "Incident overview"],
-            ["▦", "Smart infrastructure", "Parking and assets"],
-            ["◎", "Environment", "District indicators"],
-            ["⌁", "Scenario planning", "Simulation insights"]
+            ["?", "Traffic analysis", "Live feed when available"],
+            ["?", "Emergency operations", "Incident overview"],
+            ["?", "Smart infrastructure", "Parking and assets"],
+            ["?", "Environment", "District indicators"],
+            ["?", "Scenario planning", "Simulation insights"]
           ].map(([icon, title, detail]) => (
             <div className="cs-ai-capability" key={title}>
               <span>{icon}</span>
@@ -205,7 +205,7 @@ export default function CityAssistantDashboard() {
         <section className="cs-ai-chat">
           <div className="cs-ai-chatbar">
             <div>
-              <span className="cs-ai-avatar">✦</span>
+              <span className="cs-ai-avatar">?</span>
               <div><strong>CitySmart AI</strong><small>Urban intelligence assistant</small></div>
             </div>
             <button className="cs-ai-clear" onClick={clearChat}>Clear chat</button>
@@ -214,7 +214,7 @@ export default function CityAssistantDashboard() {
           <div className="cs-ai-messages">
             {messages.map((message, index) => (
               <div className={`cs-ai-message ${message.role}`} key={`${index}-${message.role}`}>
-                {message.role === "assistant" && <div className="cs-ai-message-avatar">✦</div>}
+                {message.role === "assistant" && <div className="cs-ai-message-avatar">?</div>}
                 <div className="cs-ai-bubble">
                   <div className="cs-ai-message-label">
                     {message.role === "user" ? "YOU" : "CITYSMART AI"}
@@ -226,7 +226,7 @@ export default function CityAssistantDashboard() {
             ))}
             {busy && (
               <div className="cs-ai-message assistant">
-                <div className="cs-ai-message-avatar">✦</div>
+                <div className="cs-ai-message-avatar">?</div>
                 <div className="cs-ai-bubble">
                   <div className="cs-ai-message-label">CITYSMART AI</div>
                   <div className="cs-ai-typing"><i /><i /><i /> <span>Analyzing city context...</span></div>
@@ -241,7 +241,7 @@ export default function CityAssistantDashboard() {
               <div>TRY ASKING</div>
               <div className="cs-ai-prompt-grid">
                 {prompts.map(prompt => (
-                  <button key={prompt} onClick={() => sendMessage(prompt)} disabled={busy}>{prompt} <span>↗</span></button>
+                  <button key={prompt} onClick={() => sendMessage(prompt)} disabled={busy}>{prompt} <span>?</span></button>
                 ))}
               </div>
             </div>
@@ -268,7 +268,7 @@ export default function CityAssistantDashboard() {
             <div className="cs-ai-composer-bottom">
               <span>AI responses are decision support, not real-world control commands.</span>
               <button type="submit" disabled={busy || !input.trim()}>
-                {busy ? "THINKING..." : "SEND MESSAGE"} <span>↑</span>
+                {busy ? "THINKING..." : "SEND MESSAGE"} <span>?</span>
               </button>
             </div>
           </form>
@@ -276,9 +276,9 @@ export default function CityAssistantDashboard() {
       </div>
       <div className="cs-ai-footer">
         <span>API: {apiInfo?.service || "CitySmart API"}</span>
-        <span>·</span>
+        <span>�</span>
         <span>Traffic provider: {apiInfo?.tomtom_configured ? "TomTom configured" : "Not configured"}</span>
-        <span>·</span>
+        <span>�</span>
         <span>Chat history saved in this browser</span>
       </div>
     </div>

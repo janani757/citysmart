@@ -1,7 +1,7 @@
-ï»¿import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import SimulationImpactAnalysis from "./SimulationImpactAnalysis";
 
-const API = (import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
+const API = (import.meta.env.VITE_API_BASE_URL || "https://citysmart.onrender.com").replace(/\/$/, "");
 const BASE = `${API}/api/city-intelligence`;
 
 async function apiRequest(url, options = {}) {
@@ -35,7 +35,7 @@ const moneyStyle = {
 function Metric({ label, value, sub }) {
   return <div style={{ ...moneyStyle.card, flex: 1, minWidth: 0 }}>
     <div style={moneyStyle.muted}>{label}</div>
-    <div style={moneyStyle.value}>{value ?? "â€”"}</div>
+    <div style={moneyStyle.value}>{value ?? "—"}</div>
     {sub && <div style={moneyStyle.muted}>{sub}</div>}
   </div>;
 }
@@ -196,15 +196,15 @@ export default function CityIntelligenceConsole() {
 
   return <div style={moneyStyle.panel}>
     {!open ? (
-      <button style={moneyStyle.launcher} onClick={() => setOpen(true)}>âœ¦ CitySmart AI & Live Data</button>
+      <button style={moneyStyle.launcher} onClick={() => setOpen(true)}>? CitySmart AI & Live Data</button>
     ) : (
       <div style={moneyStyle.window}>
         <div style={moneyStyle.header}>
           <div>
-            <div style={{ fontWeight: 800, fontSize: 15 }}>âœ¦ CitySmart Intelligence</div>
-            <div style={moneyStyle.muted}>Live modules Â· Digital Twin assistant</div>
+            <div style={{ fontWeight: 800, fontSize: 15 }}>? CitySmart Intelligence</div>
+            <div style={moneyStyle.muted}>Live modules · Digital Twin assistant</div>
           </div>
-          <button style={moneyStyle.secondary} onClick={() => setOpen(false)}>âœ•</button>
+          <button style={moneyStyle.secondary} onClick={() => setOpen(false)}>?</button>
         </div>
 
         <div style={moneyStyle.tabs}>
@@ -214,36 +214,36 @@ export default function CityIntelligenceConsole() {
         <div style={moneyStyle.content}>
           <div style={{ ...moneyStyle.row, justifyContent: "space-between", marginBottom: 10 }}>
             <span style={moneyStyle.muted}>{busy ? "Updating..." : "Connected module services"}</span>
-            <button style={moneyStyle.secondary} onClick={refreshAll} disabled={busy}>â†» Refresh</button>
+            <button style={moneyStyle.secondary} onClick={refreshAll} disabled={busy}>? Refresh</button>
           </div>
           {error && <div style={{ ...moneyStyle.card, color: "#ffb4a9" }}>{error}</div>}
 
           {tab === "parking" && <>
             <div style={{ marginBottom: 10 }}><Source value={parking?.source || "CONNECTING"} live={parking?.is_live} /></div>
             <div style={moneyStyle.row}>
-              <Metric label="Total capacity" value={parking?.summary?.total_capacity ?? "â€”"} />
-              <Metric label="Available" value={parking?.summary?.available ?? "â€”"} />
+              <Metric label="Total capacity" value={parking?.summary?.total_capacity ?? "—"} />
+              <Metric label="Available" value={parking?.summary?.available ?? "—"} />
             </div>
             <div style={moneyStyle.row}>
-              <Metric label="Occupancy" value={parking ? `${parking.summary.occupancy_percent}%` : "â€”"} />
-              <Metric label="EV available" value={parking?.summary?.ev_available ?? "â€”"} />
+              <Metric label="Occupancy" value={parking ? `${parking.summary.occupancy_percent}%` : "—"} />
+              <Metric label="EV available" value={parking?.summary?.ev_available ?? "—"} />
             </div>
             <div style={moneyStyle.card}>
               <strong>Parking locations</strong>
               {(parking?.parking_locations || []).map(x => <div key={x.id} style={{ padding: "9px 0", borderBottom: "1px solid #2b4058" }}>
                 <div style={moneyStyle.row}><span style={{ flex: 1 }}>{x.name}</span><strong>{x.capacity - x.occupied} free</strong></div>
-                <div style={moneyStyle.muted}>{x.occupied}/{x.capacity} occupied Â· EV {x.ev_available}/{x.ev_total} available</div>
+                <div style={moneyStyle.muted}>{x.occupied}/{x.capacity} occupied · EV {x.ev_available}/{x.ev_total} available</div>
               </div>)}
             </div>
             <div style={{ ...moneyStyle.card }}>
               <strong>Infrastructure assets</strong>
               <div style={moneyStyle.row}>
-                <Metric label="Operational" value={assets?.summary?.operational ?? "â€”"} />
-                <Metric label="Faults" value={assets?.summary?.fault ?? "â€”"} />
-                <Metric label="Maintenance" value={assets?.summary?.maintenance ?? "â€”"} />
+                <Metric label="Operational" value={assets?.summary?.operational ?? "—"} />
+                <Metric label="Faults" value={assets?.summary?.fault ?? "—"} />
+                <Metric label="Maintenance" value={assets?.summary?.maintenance ?? "—"} />
               </div>
               <Source value={assets?.source || "CONNECTING"} live={assets?.is_live} />
-              {(assets?.assets || []).map(x => <div key={x.id} style={{ padding: "6px 0", fontSize: 12 }}>{x.name} â€” <b>{x.status}</b></div>)}
+              {(assets?.assets || []).map(x => <div key={x.id} style={{ padding: "6px 0", fontSize: 12 }}>{x.name} — <b>{x.status}</b></div>)}
             </div>
             <div style={moneyStyle.muted}>{parking?.notice}</div>
           </>}
@@ -258,8 +258,8 @@ export default function CityIntelligenceConsole() {
               <div style={{ marginTop: 6 }}><Source value={environment.source_status || environment.source} live={environment.is_live} /></div>
             </div>}
             <div style={moneyStyle.row}>
-              <Metric label="Temperature" value={weather.temperature_2m != null ? `${weather.temperature_2m}Â°C` : "â€”"} />
-              <Metric label="Humidity" value={weather.relative_humidity_2m != null ? `${weather.relative_humidity_2m}%` : "â€”"} />
+              <Metric label="Temperature" value={weather.temperature_2m != null ? `${weather.temperature_2m}°C` : "—"} />
+              <Metric label="Humidity" value={weather.relative_humidity_2m != null ? `${weather.relative_humidity_2m}%` : "—"} />
             </div>
             <div style={moneyStyle.row}>
               <Metric label="European AQI" value={air.european_aqi ?? "Unavailable"} />
@@ -271,7 +271,7 @@ export default function CityIntelligenceConsole() {
             </div>
             <div style={moneyStyle.card}>
               <strong>Weather conditions</strong>
-              <p style={moneyStyle.muted}>Rain: {weather.rain ?? weather.precipitation ?? "Unavailable"} mm Â· Wind: {weather.wind_speed_10m ?? "Unavailable"} km/h</p>
+              <p style={moneyStyle.muted}>Rain: {weather.rain ?? weather.precipitation ?? "Unavailable"} mm · Wind: {weather.wind_speed_10m ?? "Unavailable"} km/h</p>
               <p style={moneyStyle.muted}>Weather and AQI are location-based model data, not street-level sensor readings. Flood risk and green coverage are not measured by this feed.</p>
             </div>
           </>}
@@ -292,7 +292,7 @@ export default function CityIntelligenceConsole() {
               <option value="heavy_rain">Heavy Rainfall</option>
               <option value="traffic_surge">Traffic Surge</option>
             </select>
-            <button style={{ ...moneyStyle.button, width: "100%", marginTop: 10 }} onClick={runScenario} disabled={busy}>â–¶ Run scenario</button>
+            <button style={{ ...moneyStyle.button, width: "100%", marginTop: 10 }} onClick={runScenario} disabled={busy}>? Run scenario</button>
             {simulation && <div style={{ ...moneyStyle.card, marginTop: 12 }}>
               <Source value="SIMULATION OUTPUT" live={false} />
               <h3 style={{ margin: "10px 0" }}>Before vs After</h3>
@@ -303,7 +303,7 @@ export default function CityIntelligenceConsole() {
                 "Flood risk score": ["flood_risk_score", "/100"],
                 "City health": ["city_health_score", "/100"],
               }).map(([label, [key, suffix]]) => <div key={key} style={{ display: "flex", justifyContent: "space-between", padding: "7px 0", borderBottom: "1px solid #2b4058", fontSize: 12 }}>
-                <span>{label}</span><b>{simulation.baseline[key] ?? "â€”"} â†’ {simulation.result[key]}{suffix}</b>
+                <span>{label}</span><b>{simulation.baseline[key] ?? "—"} ? {simulation.result[key]}{suffix}</b>
               </div>)}
               <SimulationImpactAnalysis simulation={simulation} />
               <p style={moneyStyle.muted}>{simulation.notice}</p>
