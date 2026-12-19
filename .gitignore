@@ -3,3 +3,17 @@ dist
 .env
 *.local
 .DS_Store
+
+# CitySmart local database
+data/*.db
+
+
+.env
+.env.*
+!.env.example
+venv/
+.venv/
+__pycache__/
+*.pyc
+node_modules/
+dist/

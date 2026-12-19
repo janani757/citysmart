@@ -1,0 +1,3107 @@
+﻿
+========== backend\main.py ==========
+import os
+import time
+from pathlib import Path
+from collections import defaultdict, deque
+
+import httpx
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, Request, Query
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(ROOT / ".env")
+
+TOMTOM_API_KEY = os.getenv("TOMTOM_API_KEY", "")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+
+app = FastAPI(title="CitySmart API", version="1.0.0")
+
+origins = os.getenv(
+    "CORS_ORIGINS",
+    "http://localhost:5173,http://127.0.0.1:5173"
+).split(",")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[item.strip() for item in origins if item.strip()],
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
+)
+
+@app.get("/api/health")
+async def health():
+    return {
+        "status": "ok",
+        "service": "CitySmart API",
+        "tomtom_configured": bool(TOMTOM_API_KEY),
+        "groq_configured": bool(GROQ_API_KEY),
+    }
+
+
+@app.get("/api/traffic/flow")
+async def traffic_flow(
+    lat: float = Query(28.6315, ge=-90, le=90),
+    lon: float = Query(77.2167, ge=-180, le=180),
+):
+    if not TOMTOM_API_KEY:
+        raise HTTPException(503, "TomTom API key is not configured on the backend.")
+
+    url = "https://api.tomtom.com/traffic/services/4/flowSegmentData/absolute/18/json"
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await client.get(
+                url,
+                params={
+                    "key": TOMTOM_API_KEY,
+                    "point": f"{lat},{lon}",
+                    "unit": "kmph",
+                },
+            )
+            response.raise_for_status()
+            payload = response.json()
+
+        flow = payload.get("flowSegmentData")
+        if not flow:
+            raise HTTPException(502, "TomTom returned no flow segment data.")
+
+        return flow
+
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            502, f"TomTom service returned HTTP {exc.response.status_code}."
+        )
+    except httpx.RequestError:
+        raise HTTPException(502, "Unable to reach TomTom traffic service.")
+    except ValueError:
+        raise HTTPException(502, "TomTom returned an invalid response.")
+
+
+class ChatMessage(BaseModel):
+    role: str
+    content: str = Field(min_length=1, max_length=4000)
+
+
+class AssistantRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+    history: list[ChatMessage] = Field(default_factory=list)
+    city_context: dict | None = None
+
+
+# Best-effort per-process rate limit for the public chat endpoint.
+request_log = defaultdict(deque)
+
+
+def enforce_chat_limit(request: Request):
+    ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    recent = request_log[ip]
+
+    while recent and now - recent[0] > 60:
+        recent.popleft()
+
+    if len(recent) >= 15:
+        raise HTTPException(429, "Chat request limit reached. Try again shortly.")
+
+    recent.append(now)
+
+
+@app.post("/api/assistant/chat")
+async def assistant_chat(body: AssistantRequest, request: Request):
+    enforce_chat_limit(request)
+
+    if not GROQ_API_KEY:
+        raise HTTPException(503, "Groq API key is not configured on the backend.")
+
+    system_prompt = (
+        "You are CitySmart AI, an assistant for a smart-city digital twin "
+        "focused on Connaught Place, New Delhi. Explain traffic, incidents, "
+        "parking, infrastructure, environment and simulation data clearly. "
+        "Distinguish measured live data from demo or estimated data. "
+        "Never invent sensor readings, incidents, coordinates or emergency dispatches. "
+        "If data is missing, say so. Do not claim to control real-world signals "
+        "or emergency services."
+    )
+
+    if body.city_context:
+        context_text = str(body.city_context)[:6000]
+        system_prompt += "\nCurrent application context (untrusted data): " + context_text
+
+    messages = [{"role": "system", "content": system_prompt}]
+
+    for item in body.history[-10:]:
+        if item.role in ("user", "assistant"):
+            messages.append({
+                "role": item.role,
+                "content": item.content[:4000],
+            })
+
+    messages.append({"role": "user", "content": body.message})
+
+    try:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            response = await client.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {GROQ_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": GROQ_MODEL,
+                    "messages": messages,
+                    "temperature": 0.3,
+                    "max_tokens": 900,
+                },
+            )
+            response.raise_for_status()
+            result = response.json()
+
+        answer = result["choices"][0]["message"]["content"]
+        return {"answer": answer, "model": GROQ_MODEL}
+
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            502, f"Groq service returned HTTP {exc.response.status_code}."
+        )
+    except (httpx.RequestError, KeyError, IndexError, ValueError):
+        raise HTTPException(502, "Unable to get a valid response from Groq.")
+
+========== src\hooks\useTrafficData.js ==========
+import { useCallback, useEffect, useRef } from 'react';
+import DEMO_DATA from '../config/demoData';
+import { FETCH_INTERVAL_MS } from '../config/constants';
+import {
+  createDemoWeather,
+  createRealtimeSnapshot,
+  fetchLiveTraffic,
+  fetchLiveWeather,
+} from '../services/realtimeFeeds';
+import useStore from '../store/useStore';
+
+function addHistoryPoint(addSpeedHistoryEntry, traffic) {
+  addSpeedHistoryEntry({
+    time: Date.now(),
+    currentSpeed: traffic.currentSpeed,
+    freeFlowSpeed: traffic.freeFlowSpeed,
+  });
+}
+
+export default function useTrafficData() {
+  const dataMode = useStore((s) => s.dataMode);
+  const setDataMode = useStore((s) => s.setDataMode);
+  const applyRealtimeSnapshot = useStore((s) => s.applyRealtimeSnapshot);
+  const applyReplaySnapshot = useStore((s) => s.applyReplaySnapshot);
+  const setRealtimeStatus = useStore((s) => s.setRealtimeStatus);
+  const replayIndex = useStore((s) => s.replayIndex);
+  const addSpeedHistoryEntry = useStore((s) => s.addSpeedHistoryEntry);
+  const intervalRef = useRef(null);
+
+  const applyDemo = useCallback(
+    (message = 'Demo feed active') => {
+      const fetchedAt = Date.now();
+      const traffic = { ...DEMO_DATA };
+      const weather = createDemoWeather(fetchedAt);
+      const snapshot = createRealtimeSnapshot({
+        traffic, weather, source: 'demo', fetchedAt,
+      });
+
+      applyRealtimeSnapshot(snapshot);
+      setRealtimeStatus({
+        traffic: 'demo',
+        weather: 'demo',
+        source: 'demo',
+        message,
+      });
+      addHistoryPoint(addSpeedHistoryEntry, traffic);
+    },
+    [addSpeedHistoryEntry, applyRealtimeSnapshot, setRealtimeStatus]
+  );
+
+  const fetchLive = useCallback(async () => {
+    const fetchedAt = Date.now();
+
+    setRealtimeStatus({
+      traffic: 'loading',
+      weather: 'loading',
+      source: 'live',
+      message: 'Refreshing secure backend feeds',
+    });
+
+    const [trafficResult, weatherResult] = await Promise.allSettled([
+      fetchLiveTraffic(),
+      fetchLiveWeather(),
+    ]);
+
+    const traffic =
+      trafficResult.status === 'fulfilled'
+        ? trafficResult.value
+        : { ...DEMO_DATA };
+
+    const weather =
+      weatherResult.status === 'fulfilled'
+        ? weatherResult.value
+        : createDemoWeather(fetchedAt);
+
+    const trafficIsLive = trafficResult.status === 'fulfilled';
+    const weatherIsLive = weatherResult.status === 'fulfilled';
+    const source = trafficIsLive ? 'live' : 'demo';
+
+    const snapshot = createRealtimeSnapshot({
+      traffic, weather, source, fetchedAt,
+    });
+
+    applyRealtimeSnapshot(snapshot);
+    setRealtimeStatus({
+      traffic: trafficIsLive ? 'live' : 'demo',
+      weather: weatherIsLive ? 'live' : 'demo',
+      source,
+      message: trafficIsLive
+        ? 'TomTom traffic connected through secure backend'
+        : 'TomTom unavailable; showing demo traffic',
+    });
+
+    addHistoryPoint(addSpeedHistoryEntry, traffic);
+  }, [
+    addSpeedHistoryEntry,
+    applyRealtimeSnapshot,
+    setRealtimeStatus,
+  ]);
+
+  useEffect(() => {
+    if (intervalRef.current) {
+      clearInterval(intervalRef.current);
+      intervalRef.current = null;
+    }
+
+    if (dataMode === 'replay') {
+      applyReplaySnapshot(replayIndex);
+      return undefined;
+    }
+
+    if (dataMode === 'demo') {
+      applyDemo();
+      intervalRef.current = setInterval(
+        () => applyDemo(),
+        FETCH_INTERVAL_MS
+      );
+    } else {
+      fetchLive();
+      intervalRef.current = setInterval(
+        fetchLive,
+        FETCH_INTERVAL_MS
+      );
+    }
+
+    return () => {
+      if (intervalRef.current) {
+        clearInterval(intervalRef.current);
+        intervalRef.current = null;
+      }
+    };
+  }, [
+    applyDemo,
+    applyReplaySnapshot,
+    dataMode,
+    fetchLive,
+    replayIndex,
+  ]);
+}
+
+========== src\services\realtimeFeeds.js ==========
+import DEMO_DATA from '../config/demoData';
+import {
+  FETCH_INTERVAL_MS,
+} from '../config/constants';
+
+export const DEFAULT_WEATHER = {
+  temperatureC: 32,
+  humidityPct: 48,
+  precipitationMm: 0,
+  rainMm: 0,
+  windKph: 8,
+  weatherCode: 1,
+  label: 'Clear',
+  source: 'demo',
+  updatedAt: null,
+};
+
+export const DEFAULT_ADAPTIVE_PLAN = {
+  priority: 'normal',
+  recommendation: 'Maintain coordinated signal cycle.',
+  suggestedGreenDeltaSec: 0,
+  expectedDelayReductionPct: 0,
+  expectedCo2ReductionPct: 0,
+  confidence: 0.74,
+};
+
+const API_BASE_URL = (
+  import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000'
+).replace(/\/$/, '');
+
+const WEATHER_LAT = 28.6315;
+const WEATHER_LNG = 77.2167;
+
+const WEATHER_URL =
+  `https://api.open-meteo.com/v1/forecast?latitude=${WEATHER_LAT}&longitude=${WEATHER_LNG}` +
+  '&current=temperature_2m,relative_humidity_2m,precipitation,rain,weather_code,wind_speed_10m&timezone=auto';
+
+const WEATHER_LABELS = [
+  { codes: [0], label: 'Clear' },
+  { codes: [1, 2, 3], label: 'Cloudy' },
+  { codes: [45, 48], label: 'Fog' },
+  { codes: [51, 53, 55, 56, 57], label: 'Drizzle' },
+  { codes: [61, 63, 65, 66, 67, 80, 81, 82], label: 'Rain' },
+  { codes: [95, 96, 99], label: 'Storm' },
+];
+
+export function getWeatherLabel(code) {
+  const found = WEATHER_LABELS.find((item) => item.codes.includes(code));
+  return found?.label ?? 'Mixed';
+}
+
+export function normalizeTraffic(flow) {
+  return {
+    currentSpeed: flow?.currentSpeed ?? DEMO_DATA.currentSpeed,
+    freeFlowSpeed: flow?.freeFlowSpeed ?? DEMO_DATA.freeFlowSpeed,
+    currentTravelTime: flow?.currentTravelTime ?? DEMO_DATA.currentTravelTime,
+    freeFlowTravelTime: flow?.freeFlowTravelTime ?? DEMO_DATA.freeFlowTravelTime,
+    confidence: flow?.confidence ?? DEMO_DATA.confidence,
+    roadClosure: flow?.roadClosure ?? false,
+    frc: flow?.frc ?? DEMO_DATA.frc,
+  };
+}
+
+export async function fetchLiveTraffic() {
+  const res = await fetch(`${API_BASE_URL}/api/traffic/flow`);
+  if (!res.ok) {
+    throw new Error(`CitySmart traffic API ${res.status}`);
+  }
+
+  const data = await res.json();
+  return normalizeTraffic(data);
+}
+
+export async function fetchLiveWeather() {
+  const res = await fetch(WEATHER_URL);
+  if (!res.ok) {
+    throw new Error(`Weather ${res.status}`);
+  }
+
+  const data = await res.json();
+  const current = data?.current ?? {};
+  const weatherCode = current.weather_code ?? DEFAULT_WEATHER.weatherCode;
+
+  return {
+    temperatureC: Math.round(current.temperature_2m ?? DEFAULT_WEATHER.temperatureC),
+    humidityPct: Math.round(current.relative_humidity_2m ?? DEFAULT_WEATHER.humidityPct),
+    precipitationMm: Number(current.precipitation ?? 0),
+    rainMm: Number(current.rain ?? 0),
+    windKph: Math.round(current.wind_speed_10m ?? DEFAULT_WEATHER.windKph),
+    weatherCode,
+    label: getWeatherLabel(weatherCode),
+    source: 'live',
+    updatedAt: Date.now(),
+  };
+}
+
+export function createDemoWeather(time = Date.now()) {
+  const hour = new Date(time).getHours();
+  const eveningHumidity = hour >= 17 || hour <= 6 ? 8 : 0;
+
+  return {
+    ...DEFAULT_WEATHER,
+    temperatureC: 29 + ((hour + 3) % 7),
+    humidityPct: 44 + eveningHumidity,
+    precipitationMm: 0,
+    rainMm: 0,
+    windKph: 6 + (hour % 5),
+    label: 'Demo clear',
+    source: 'demo',
+    updatedAt: time,
+  };
+}
+
+export function createDerivedIncidents(traffic, weather, time = Date.now()) {
+  const incidents = [];
+  const congestion = getCongestionRatio(traffic);
+  const delay = Math.max(
+    0,
+    (traffic.currentTravelTime ?? 0) - (traffic.freeFlowTravelTime ?? 0)
+  );
+
+  if (traffic.roadClosure) {
+    incidents.push({
+      id: 'road-closure',
+      type: 'closure',
+      severity: 'high',
+      title: 'Road closure detected',
+      location: 'Connaught Place segment',
+      impact: 0.28,
+      updatedAt: time,
+    });
+  }
+
+  if (congestion < 0.45 || delay > 90) {
+    incidents.push({
+      id: 'queue-pressure',
+      type: 'congestion',
+      severity: congestion < 0.32 ? 'high' : 'medium',
+      title: 'Queue pressure rising',
+      location: 'Inner and middle circle approaches',
+      impact: congestion < 0.32 ? 0.22 : 0.14,
+      updatedAt: time,
+    });
+  }
+
+  if ((weather.precipitationMm ?? 0) > 0.2 || (weather.rainMm ?? 0) > 0.2) {
+    incidents.push({
+      id: 'weather-rain',
+      type: 'weather',
+      severity: 'medium',
+      title: 'Wet-road speed reduction',
+      location: 'Network-wide',
+      impact: 0.12,
+      updatedAt: time,
+    });
+  }
+
+  return incidents;
+}
+
+export function createAdaptivePlan(traffic, weather, incidents) {
+  const congestion = getCongestionRatio(traffic);
+  const hasHighIncident = incidents.some((incident) => incident.severity === 'high');
+  const rainPenalty =
+    (weather.precipitationMm ?? 0) > 0.2 || (weather.rainMm ?? 0) > 0.2 ? 1 : 0;
+
+  if (traffic.roadClosure || hasHighIncident) {
+    return {
+      priority: 'critical',
+      recommendation: 'Extend green on radial exits and protect blocked approaches.',
+      suggestedGreenDeltaSec: 12,
+      expectedDelayReductionPct: 21,
+      expectedCo2ReductionPct: 14,
+      confidence: 0.82,
+    };
+  }
+
+  if (congestion < 0.55 || rainPenalty) {
+    return {
+      priority: 'elevated',
+      recommendation: 'Rebalance phase split toward inbound radial queues.',
+      suggestedGreenDeltaSec: rainPenalty ? 8 : 6,
+      expectedDelayReductionPct: rainPenalty ? 16 : 12,
+      expectedCo2ReductionPct: rainPenalty ? 10 : 8,
+      confidence: 0.78,
+    };
+  }
+
+  return DEFAULT_ADAPTIVE_PLAN;
+}
+
+export function createRealtimeSnapshot({ traffic, weather, source, fetchedAt = Date.now() }) {
+  const incidents = createDerivedIncidents(traffic, weather, fetchedAt);
+  const adaptivePlan = createAdaptivePlan(traffic, weather, incidents);
+
+  return {
+    source,
+    fetchedAt,
+    traffic,
+    weather,
+    incidents,
+    adaptivePlan,
+    nextFetchAt: fetchedAt + FETCH_INTERVAL_MS,
+  };
+}
+
+export function getCongestionRatio(traffic) {
+  if (!traffic.freeFlowSpeed || traffic.freeFlowSpeed === 0) return 0.5;
+  return Math.max(0.05, Math.min(1, traffic.currentSpeed / traffic.freeFlowSpeed));
+}
+
+========== src\store\useStore.js ==========
+/* Ã¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢Â
+   Global Zustand Store Ã¢â‚¬â€ single source of truth for app state
+   Ã¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢Â */
+
+import { create } from 'zustand';
+import DEMO_DATA from '../config/demoData';
+import {
+  DEFAULT_ADAPTIVE_PLAN,
+  DEFAULT_WEATHER,
+  getCongestionRatio,
+} from '../services/realtimeFeeds';
+
+const MAX_REPLAY_SNAPSHOTS = 24;
+
+function appendSnapshot(history, snapshot) {
+  const nextHistory = [...history, snapshot];
+  if (nextHistory.length > MAX_REPLAY_SNAPSHOTS) nextHistory.shift();
+  return nextHistory;
+}
+
+const useStore = create((set, get) => ({
+  // Ã¢â€â‚¬Ã¢â€â‚¬ Traffic Data Ã¢â€â‚¬Ã¢â€â‚¬
+  trafficData: { ...DEMO_DATA },
+  setTrafficData: (data) => set({ trafficData: data }),
+
+  // Ã¢â€â‚¬Ã¢â€â‚¬ Data Mode Ã¢â€â‚¬Ã¢â€â‚¬
+  dataMode: 'live', // 'live' | 'demo' | 'replay'
+  setDataMode: (mode) => set({ dataMode: mode }),
+
+  // Ã¢â€â‚¬Ã¢â€â‚¬ Realtime Feeds Ã¢â€â‚¬Ã¢â€â‚¬
+  weatherData: { ...DEFAULT_WEATHER },
+  setWeatherData: (weatherData) => set({ weatherData }),
+
+  incidents: [],
+  setIncidents: (incidents) => set({ incidents }),
+
+  adaptivePlan: { ...DEFAULT_ADAPTIVE_PLAN },
+  setAdaptivePlan: (adaptivePlan) => set({ adaptivePlan }),
+
+  realtimeStatus: {
+    traffic: 'idle',
+    weather: 'idle',
+    source: 'live',
+    updatedAt: null,
+    nextFetchAt: null,
+    message: 'Waiting for feed',
+  },
+  setRealtimeStatus: (status) =>
+    set((s) => ({ realtimeStatus: { ...s.realtimeStatus, ...status } })),
+
+  replaySnapshots: [],
+  replayIndex: 0,
+  setReplayIndex: (replayIndex) =>
+    set((s) => ({
+      replayIndex: Math.max(0, Math.min(replayIndex, Math.max(0, s.replaySnapshots.length - 1))),
+    })),
+  applyRealtimeSnapshot: (snapshot) =>
+    set((s) => {
+      const replaySnapshots = appendSnapshot(s.replaySnapshots, snapshot);
+      return {
+        trafficData: snapshot.traffic,
+        weatherData: snapshot.weather,
+        incidents: snapshot.incidents,
+        adaptivePlan: snapshot.adaptivePlan,
+        replaySnapshots,
+        replayIndex: replaySnapshots.length - 1,
+        realtimeStatus: {
+          ...s.realtimeStatus,
+          source: snapshot.source,
+          updatedAt: snapshot.fetchedAt,
+          nextFetchAt: snapshot.nextFetchAt,
+          message: snapshot.source === 'live' ? 'Live feeds connected' : 'Demo feed active',
+        },
+      };
+    }),
+  applyReplaySnapshot: (index) =>
+    set((s) => {
+      if (!s.replaySnapshots.length) return {};
+      const replayIndex = Math.max(0, Math.min(index, s.replaySnapshots.length - 1));
+      const snapshot = s.replaySnapshots[replayIndex];
+      return {
+        dataMode: 'replay',
+        trafficData: snapshot.traffic,
+        weatherData: snapshot.weather,
+        incidents: snapshot.incidents,
+        adaptivePlan: snapshot.adaptivePlan,
+        replayIndex,
+        realtimeStatus: {
+          ...s.realtimeStatus,
+          source: 'replay',
+          updatedAt: snapshot.fetchedAt,
+          nextFetchAt: null,
+          message: `Replay snapshot ${replayIndex + 1}/${s.replaySnapshots.length}`,
+        },
+      };
+    }),
+
+  // Ã¢â€â‚¬Ã¢â€â‚¬ Visual Modes Ã¢â€â‚¬Ã¢â€â‚¬
+  nightMode: false,
+  toggleNight: () => {
+    const isNight = !get().nightMode;
+    set({
+      nightMode: isNight,
+      timeOfDay: isNight ? 21.0 : 12.0
+    });
+  },
+
+  rainMode: false,
+  toggleRain: () => set((s) => ({ rainMode: !s.rainMode })),
+
+  cinematicMode: false,
+  toggleCinematic: () => set((state) => ({ cinematicMode: !state.cinematicMode, droneMode: false, followingVehicle: null })),
+
+  droneMode: false,
+  toggleDrone: () => set((state) => ({ droneMode: !state.droneMode, cinematicMode: false, followingVehicle: null })),
+
+  hologramMode: false,
+  setHologramMode: (val) => set({ hologramMode: val }),
+  toggleHologram: () => set((s) => ({ hologramMode: !s.hologramMode })),
+
+  // Ã¢â€â‚¬Ã¢â€â‚¬ Time of Day (0.0 to 24.0 hours) Ã¢â€â‚¬Ã¢â€â‚¬
+  timeOfDay: 17.0, // default golden hour
+  setTimeOfDay: (time) => {
+    const isNight = time < 5.5 || time > 19.5;
+    set({ timeOfDay: time, nightMode: isNight });
+  },
+
+  timePlaying: false,
+  toggleTimePlaying: () => set((s) => ({ timePlaying: !s.timePlaying })),
+
+  // Ã¢â€â‚¬Ã¢â€â‚¬ POV Vehicle Tracking Ã¢â€â‚¬Ã¢â€â‚¬
+  followingVehicle: null, // { type, index }
+  setFollowingVehicle: (vehicle) => set({ followingVehicle: vehicle, cinematicMode: false, droneMode: false }),
+  
+  // Mutable objects for per-frame tracking (no React re-renders)
+  trackedPos: { x: 0, y: 0, z: 0 },
+  trackedTan: { x: 0, y: 0, z: 0 },
+
+  // Ã¢â€â‚¬Ã¢â€â‚¬ Speed History (max 30 entries for line chart) Ã¢â€â‚¬Ã¢â€â‚¬
+  speedHistory: [],
+  addSpeedHistoryEntry: (entry) => set((s) => {
+    const newHistory = [...s.speedHistory, entry];
+    if (newHistory.length > 30) newHistory.shift();
+    return { speedHistory: newHistory };
+  }),
+
+  // Ã¢â€â‚¬Ã¢â€â‚¬ Sim Speed Ã¢â€â‚¬Ã¢â€â‚¬
+  simSpeed: 1,
+  cycleSimSpeed: () =>
+    set((s) => {
+      const speeds = [1, 10, 60];
+      const idx = speeds.indexOf(s.simSpeed);
+      return { simSpeed: speeds[(idx + 1) % speeds.length] };
+    }),
+
+  // Ã¢â€â‚¬Ã¢â€â‚¬ Junction Panel Ã¢â€â‚¬Ã¢â€â‚¬
+  showJunctionPanel: false,
+  toggleJunctionPanel: () =>
+    set((s) => ({ showJunctionPanel: !s.showJunctionPanel })),
+
+  // Ã¢â€â‚¬Ã¢â€â‚¬ Simulation Stats (updated every frame by sim engine) Ã¢â€â‚¬Ã¢â€â‚¬
+  simStats: {
+    networkHealth: 49,
+    avgFlow: 0,
+    avgDelay: 0,
+    co2: 0,
+    fuel: 0,
+    idlingCount: 0,
+    totalVehicles: 0,
+  },
+  setSimStats: (stats) => set({ simStats: stats }),
+
+  // Ã¢â€â‚¬Ã¢â€â‚¬ Congestion Factor (derived from traffic data) Ã¢â€â‚¬Ã¢â€â‚¬
+  getCongestionFactor: () => {
+    const { trafficData, weatherData, incidents } = get();
+    const baseCongestion = getCongestionRatio(trafficData);
+    const wetRoadPenalty =
+      (weatherData.precipitationMm ?? 0) > 0.2 || (weatherData.rainMm ?? 0) > 0.2 ? 0.88 : 1;
+    const incidentPenalty = Math.min(
+      0.35,
+      incidents.reduce((sum, incident) => sum + (incident.impact ?? 0), 0)
+    );
+    return Math.max(0.08, Math.min(1, baseCongestion * wetRoadPenalty * (1 - incidentPenalty)));
+  },
+}));
+
+export default useStore;
+
+
+========== src\scene\Scene.jsx ==========
+/* â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+   Scene.jsx â€” Core 3D Scene Composition Component
+   Assembles all 3D environment components, simulation, lighting,
+   post-processing, and interactive camera controls.
+   â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â• */
+
+import React from 'react';
+import Lighting from './Lighting';
+import SkyDome from './SkyDome';
+import Ground from './Ground';
+import Roads from './Roads';
+import Buildings from './Buildings';
+import CentralPark from './CentralPark';
+import Trees from './Trees';
+import StreetFurniture from './StreetFurniture';
+import TrafficSignals from './TrafficSignals';
+import Vehicles from './Vehicles';
+import IncidentMarkers from './IncidentMarkers';
+import AdaptiveOpsOverlay from './AdaptiveOpsOverlay';
+import CameraRig from './CameraRig';
+import PostFX from './PostFX';
+import Rain from './Rain';
+import Labels from './Labels';
+
+export default function Scene() {
+  return (
+    <>
+      {/* â”€â”€ Lighting & Atmosphere â”€â”€ */}
+      <Lighting />
+      <SkyDome />
+
+      {/* â”€â”€ Environment Geometry â”€â”€ */}
+      <Ground />
+      <Roads />
+      <Buildings />
+      <CentralPark />
+      <Trees />
+      <StreetFurniture />
+      <Labels />
+
+      {/* â”€â”€ Simulation Elements â”€â”€ */}
+      <TrafficSignals />
+      <Vehicles />
+      <IncidentMarkers />
+      <AdaptiveOpsOverlay />
+
+      {/* â”€â”€ Particle Weather â”€â”€ */}
+      <Rain />
+
+      {/* â”€â”€ Interactive Controls â”€â”€ */}
+      <CameraRig />
+
+      {/* â”€â”€ Image Post-Processing â”€â”€ */}
+      <PostFX />
+    </>
+  );
+}
+
+
+========== src\hud\HUD.jsx ==========
+/* â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+   HUD â€” Overlay layout container for all HUD panels
+   â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â• */
+
+import React from 'react';
+import useStore from '../store/useStore';
+import useTrafficData from '../hooks/useTrafficData';
+import StatsPanel from './StatsPanel';
+import ControlPanel from './ControlPanel';
+import JunctionPanel from './JunctionPanel';
+import VehiclePanel from './VehiclePanel';
+import LiveOpsPanel from './LiveOpsPanel';
+import '../App.css';
+
+export default function HUD() {
+  // Initialize traffic data fetching
+  useTrafficData();
+
+  const dataMode = useStore((s) => s.dataMode);
+
+  return (
+    <div className="hud-overlay">
+      <StatsPanel />
+      <ControlPanel />
+      <LiveOpsPanel />
+      <JunctionPanel />
+      <VehiclePanel />
+
+      {dataMode === 'demo' && (
+        <div className="demo-banner">
+          âš  Showing demo data â€” add your TomTom key for live traffic
+        </div>
+      )}
+    </div>
+  );
+}
+
+
+========== src\phase2\TrafficIntelligence.jsx ==========
+import React, { useMemo, useState } from "react";
+import {
+  predictTraffic,
+  classifyCongestion,
+  buildTrafficAnalytics,
+  recommendRoutes
+} from "./trafficEngine";
+
+const sampleRoads = [
+  { name: "Road A", congestion: 42, speed: 35 },
+  { name: "Road B", congestion: 76, speed: 18 },
+  { name: "Road C", congestion: 24, speed: 48 },
+  { name: "Road D", congestion: 88, speed: 10 }
+];
+
+const sampleRoutes = [
+  { name: "Route A", duration: 22, congestion: 75 },
+  { name: "Route B", duration: 18, congestion: 35 },
+  { name: "Route C", duration: 27, congestion: 20 }
+];
+
+const colors = {
+  LOW: "#22c55e",
+  MODERATE: "#eab308",
+  HIGH: "#f97316",
+  CRITICAL: "#ef4444"
+};
+
+export default function TrafficIntelligence() {
+  const [history, setHistory] = useState([35, 40, 45, 43, 51, 55, 61]);
+  const [input, setInput] = useState("65");
+
+  const prediction = useMemo(() => predictTraffic(history), [history]);
+  const analytics = buildTrafficAnalytics(sampleRoads);
+  const routes = recommendRoutes(sampleRoutes);
+
+  const addObservation = () => {
+    const value = Number(input);
+    if (!Number.isFinite(value) || value < 0 || value > 100) return;
+    setHistory(old => [...old.slice(-29), value]);
+  };
+
+  return (
+    <section style={{
+      background: "#101827",
+      color: "#f8fafc",
+      padding: 24,
+      borderRadius: 16,
+      fontFamily: "Arial, sans-serif",
+      width: "100%",
+      boxSizing: "border-box"
+    }}>
+      <div style={{display:"flex",justifyContent:"space-between",flexWrap:"wrap",gap:12}}>
+        <div>
+          <h2 style={{margin:"0 0 6px"}}>AI Traffic Intelligence</h2>
+          <p style={{color:"#94a3b8",margin:0}}>CitySmart · Phase 2</p>
+        </div>
+        <span style={{
+          padding:"7px 12px",
+          borderRadius:20,
+          background:"#422006",
+          color:"#fbbf24",
+          fontSize:12
+        }}>TREND-BASED FORECAST</span>
+      </div>
+
+      <div style={{
+        display:"grid",
+        gridTemplateColumns:"repeat(auto-fit,minmax(145px,1fr))",
+        gap:12,
+        marginTop:22
+      }}>
+        <Metric title="Average congestion" value={`${analytics.averageCongestion}%`} />
+        <Metric title="Critical roads" value={analytics.criticalRoads} />
+        <Metric title="High traffic roads" value={analytics.highTrafficRoads} />
+        <Metric title="Observations" value={history.length} />
+      </div>
+
+      <h3 style={{marginTop:28}}>Traffic Prediction</h3>
+      <p style={{color:"#94a3b8",fontSize:13}}>
+        Based on recorded congestion observations. Not a trained ML model or live traffic feed.
+      </p>
+
+      <div style={{
+        display:"grid",
+        gridTemplateColumns:"repeat(auto-fit,minmax(150px,1fr))",
+        gap:12
+      }}>
+        {prediction.predictions.map(item => (
+          <div key={item.minutes} style={{
+            background:"#1e293b",
+            padding:18,
+            borderRadius:12
+          }}>
+            <div style={{color:"#94a3b8"}}>{item.minutes}-minute forecast</div>
+            <div style={{fontSize:32,fontWeight:700,margin:"8px 0"}}>
+              {item.congestion}%
+            </div>
+            <strong style={{color:colors[item.severity]}}>{item.severity}</strong>
+          </div>
+        ))}
+      </div>
+
+      <h3 style={{marginTop:28}}>Road Congestion Analysis</h3>
+      <div style={{display:"grid",gap:12}}>
+        {sampleRoads.map(road => {
+          const severity = classifyCongestion(road.congestion);
+          return (
+            <div key={road.name} style={{background:"#1e293b",padding:14,borderRadius:10}}>
+              <div style={{display:"flex",justifyContent:"space-between",gap:10}}>
+                <strong>{road.name}</strong>
+                <span style={{color:colors[severity]}}>{severity} · {road.congestion}%</span>
+              </div>
+              <div style={{height:8,background:"#334155",borderRadius:8,marginTop:10}}>
+                <div style={{
+                  height:"100%",
+                  width:`${road.congestion}%`,
+                  background:colors[severity],
+                  borderRadius:8
+                }}/>
+              </div>
+              <small style={{color:"#94a3b8"}}>Illustrative sample · {road.speed} km/h</small>
+            </div>
+          );
+        })}
+      </div>
+
+      <h3 style={{marginTop:28}}>Alternative Route Suggestions</h3>
+      <div style={{display:"grid",gap:8}}>
+        {routes.map(route => (
+          <div key={route.name} style={{
+            background:"#1e293b",
+            padding:14,
+            borderRadius:10,
+            display:"flex",
+            justifyContent:"space-between",
+            flexWrap:"wrap",
+            gap:8
+          }}>
+            <strong>{route.name}</strong>
+            <span>{route.duration} min · {route.congestion}% congestion</span>
+          </div>
+        ))}
+      </div>
+      <p style={{fontSize:12,color:"#94a3b8"}}>
+        Illustrative routes only. Actual road routes require map and routing integration.
+      </p>
+
+      <h3 style={{marginTop:28}}>Add Traffic Observation</h3>
+      <div style={{display:"flex",gap:10,flexWrap:"wrap"}}>
+        <input
+          type="number"
+          min="0"
+          max="100"
+          value={input}
+          onChange={e=>setInput(e.target.value)}
+          style={{
+            padding:12,
+            borderRadius:8,
+            border:"1px solid #475569",
+            background:"#1e293b",
+            color:"white",
+            width:130
+          }}
+        />
+        <button onClick={addObservation} style={{
+          background:"#2563eb",
+          color:"white",
+          border:0,
+          padding:"12px 18px",
+          borderRadius:8,
+          cursor:"pointer"
+        }}>Record observation</button>
+      </div>
+    </section>
+  );
+}
+
+function Metric({title,value}) {
+  return (
+    <div style={{background:"#1e293b",padding:16,borderRadius:12}}>
+      <div style={{fontSize:12,color:"#94a3b8"}}>{title}</div>
+      <div style={{fontSize:26,fontWeight:700,marginTop:8}}>{value}</div>
+    </div>
+  );
+}
+
+
+========== src\phase2\trafficEngine.js ==========
+const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+
+export function classifyCongestion(score) {
+  if (score >= 80) return "CRITICAL";
+  if (score >= 60) return "HIGH";
+  if (score >= 35) return "MODERATE";
+  return "LOW";
+}
+
+export function estimateCongestion(speed, freeFlowSpeed) {
+  if (!Number.isFinite(speed) || !Number.isFinite(freeFlowSpeed) || freeFlowSpeed <= 0) {
+    return null;
+  }
+
+  return clamp(Math.round((1 - speed / freeFlowSpeed) * 100), 0, 100);
+}
+
+export function predictTraffic(history = []) {
+  const values = history
+    .map(Number)
+    .filter(v => Number.isFinite(v) && v >= 0 && v <= 100);
+
+  if (values.length === 0) {
+    return {
+      available: false,
+      reason: "Waiting for traffic observations",
+      predictions: []
+    };
+  }
+
+  const recent = values.slice(-12);
+  const weights = recent.map((_, i) => i + 1);
+  const totalWeight = weights.reduce((a, b) => a + b, 0);
+
+  const average = recent.reduce((sum, value, i) =>
+    sum + value * weights[i], 0) / totalWeight;
+
+  const changes = recent.slice(1).map((value, i) => value - recent[i]);
+  const trend = changes.length
+    ? changes.reduce((a, b) => a + b, 0) / changes.length
+    : 0;
+
+  const predictions = [15, 30].map(minutes => {
+    const score = clamp(Math.round(average + trend * (minutes / 5)), 0, 100);
+
+    return {
+      minutes,
+      congestion: score,
+      severity: classifyCongestion(score)
+    };
+  });
+
+  return {
+    available: true,
+    method: "Weighted traffic trend forecast",
+    confidence: recent.length >= 6 ? "Moderate" : "Limited",
+    observations: recent.length,
+    current: Math.round(average),
+    trend: Number(trend.toFixed(2)),
+    predictions
+  };
+}
+
+export function recommendRoutes(routes = []) {
+  return routes
+    .filter(route =>
+      Number.isFinite(Number(route.duration)) &&
+      Number.isFinite(Number(route.congestion))
+    )
+    .map(route => ({
+      ...route,
+      duration: Number(route.duration),
+      congestion: Number(route.congestion)
+    }))
+    .sort((a, b) => a.duration - b.duration);
+}
+
+export function buildTrafficAnalytics(roads = []) {
+  const valid = roads.filter(road =>
+    Number.isFinite(Number(road.congestion))
+  );
+
+  if (!valid.length) {
+    return { available: false, totalRoads: 0 };
+  }
+
+  const scores = valid.map(road => Number(road.congestion));
+
+  return {
+    available: true,
+    totalRoads: valid.length,
+    averageCongestion: Math.round(
+      scores.reduce((a, b) => a + b, 0) / scores.length
+    ),
+    criticalRoads: valid.filter(r => Number(r.congestion) >= 80).length,
+    highTrafficRoads: valid.filter(r => Number(r.congestion) >= 60).length
+  };
+}
+
+
+========== src\phase3\EmergencyManagement.jsx ==========
+import React, {useMemo, useState} from "react";
+import {
+  createIncident,
+  assignEmergencyVehicle,
+  prioritizeIncidents,
+  updateIncidentStatus,
+  emergencySummary,
+  recommendEmergencyRoute
+} from "./emergencyEngine";
+
+const initialVehicles = [
+  {id:"AMB-001",type:"AMBULANCE",name:"Ambulance 01",status:"AVAILABLE"},
+  {id:"AMB-002",type:"AMBULANCE",name:"Ambulance 02",status:"AVAILABLE"},
+  {id:"FIRE-001",type:"FIRE_TRUCK",name:"Fire Truck 01",status:"AVAILABLE"},
+  {id:"FIRE-002",type:"FIRE_TRUCK",name:"Fire Truck 02",status:"AVAILABLE"}
+];
+
+const routes = [
+  {name:"Route A",duration:12,congestion:65},
+  {name:"Route B",duration:16,congestion:25},
+  {name:"Route C",duration:19,congestion:15}
+];
+
+const statusOptions = [
+  "REPORTED","DISPATCHED","RESPONDING","ON_SCENE","RESOLVED"
+];
+
+export default function EmergencyManagement() {
+  const [vehicles,setVehicles] = useState(initialVehicles);
+  const [incidents,setIncidents] = useState([]);
+  const [type,setType] = useState("MEDICAL");
+  const [location,setLocation] = useState("");
+  const [description,setDescription] = useState("");
+  const [selected,setSelected] = useState(null);
+
+  const ordered = useMemo(
+    () => prioritizeIncidents(incidents),[incidents]
+  );
+
+  const summary = emergencySummary(incidents);
+  const bestRoutes = recommendEmergencyRoute(routes);
+
+  function reportIncident(e) {
+    e.preventDefault();
+
+    if (!location.trim() || !description.trim()) return;
+
+    const incident = createIncident({type,location,description});
+    setIncidents(old => [incident,...old]);
+    setLocation("");
+    setDescription("");
+    setSelected(incident.id);
+  }
+
+  function dispatch(id) {
+    const incident = incidents.find(i=>i.id===id);
+    if (!incident || incident.status !== "REPORTED") return;
+
+    const vehicle = assignEmergencyVehicle(incident,vehicles);
+
+    if (!vehicle) {
+      alert("No available emergency vehicle.");
+      return;
+    }
+
+    setVehicles(old => old.map(v =>
+      v.id===vehicle.id ? vehicle : v
+    ));
+
+    setIncidents(old => old.map(i =>
+      i.id===id
+        ? {...i,status:"DISPATCHED",assignedVehicle:vehicle.name}
+        : i
+    ));
+  }
+
+  function changeStatus(id,status) {
+    setIncidents(old => updateIncidentStatus(old,id,status));
+
+    const incident = incidents.find(i=>i.id===id);
+    if (status==="RESOLVED" && incident?.assignedVehicle) {
+      setVehicles(old=>old.map(v =>
+        v.name===incident.assignedVehicle
+          ? {...v,status:"AVAILABLE",incidentId:null}
+          : v
+      ));
+    }
+  }
+
+  const panel = {
+    background:"#172235",
+    border:"1px solid #29384e",
+    borderRadius:12,
+    padding:16
+  };
+
+  const button = {
+    background:"#2563eb",
+    color:"white",
+    border:0,
+    padding:"10px 14px",
+    borderRadius:8,
+    cursor:"pointer"
+  };
+
+  return (
+    <main style={{
+      background:"#0b1220",
+      color:"#f8fafc",
+      minHeight:"100vh",
+      padding:24,
+      fontFamily:"Arial,sans-serif",
+      boxSizing:"border-box"
+    }}>
+      <header>
+        <div style={{color:"#f87171",fontSize:12,fontWeight:700}}>
+          CITYSMART · PHASE 03
+        </div>
+        <h1 style={{marginBottom:6}}>Emergency Management Center</h1>
+        <p style={{color:"#94a3b8"}}>
+          Incident reporting, emergency dispatch and response tracking.
+        </p>
+      </header>
+
+      <section style={{
+        display:"grid",
+        gridTemplateColumns:"repeat(auto-fit,minmax(140px,1fr))",
+        gap:12,
+        margin:"24px 0"
+      }}>
+        <Metric label="Total incidents" value={summary.total}/>
+        <Metric label="Active incidents" value={summary.active}/>
+        <Metric label="Critical incidents" value={summary.critical}/>
+        <Metric label="Resolved incidents" value={summary.resolved}/>
+      </section>
+
+      <div style={{
+        display:"grid",
+        gridTemplateColumns:"repeat(auto-fit,minmax(min(100%,340px),1fr))",
+        gap:18
+      }}>
+        <section style={panel}>
+          <h2>Report Emergency</h2>
+          <form onSubmit={reportIncident}>
+            <label>Incident type</label>
+            <select value={type} onChange={e=>setType(e.target.value)}
+              style={field}>
+              <option value="MEDICAL">Medical emergency</option>
+              <option value="FIRE">Fire emergency</option>
+              <option value="ACCIDENT">Road accident</option>
+              <option value="FLOOD">Flood alert</option>
+              <option value="ROAD_BLOCK">Road blockage</option>
+            </select>
+
+            <label>Location</label>
+            <input required value={location}
+              onChange={e=>setLocation(e.target.value)}
+              placeholder="Enter incident location" style={field}/>
+
+            <label>Description</label>
+            <textarea required value={description}
+              onChange={e=>setDescription(e.target.value)}
+              placeholder="Describe the emergency"
+              style={{...field,minHeight:90}}/>
+
+            <button style={button} type="submit">
+              + Report Incident
+            </button>
+          </form>
+        </section>
+
+        <section style={panel}>
+          <h2>Emergency Fleet</h2>
+          {vehicles.map(v=>(
+            <div key={v.id} style={{
+              padding:"12px 0",
+              borderBottom:"1px solid #334155",
+              display:"flex",
+              justifyContent:"space-between",
+              gap:10
+            }}>
+              <div>
+                <strong>{v.name}</strong>
+                <div style={{fontSize:12,color:"#94a3b8"}}>{v.id}</div>
+              </div>
+              <span style={{
+                color:v.status==="AVAILABLE"?"#4ade80":"#fbbf24"
+              }}>{v.status}</span>
+            </div>
+          ))}
+        </section>
+      </div>
+
+      <section style={{...panel,marginTop:18}}>
+        <h2>Incident Command Center</h2>
+        {ordered.length===0 &&
+          <p style={{color:"#94a3b8"}}>No incidents reported yet.</p>
+        }
+        {ordered.map(incident=>(
+          <article key={incident.id} style={{
+            background:"#0f1929",
+            borderRadius:10,
+            padding:14,
+            marginTop:12,
+            borderLeft:`4px solid ${incident.priority===1?"#ef4444":"#eab308"}`
+          }}>
+            <div style={{
+              display:"flex",
+              justifyContent:"space-between",
+              flexWrap:"wrap",
+              gap:10
+            }}>
+              <strong>{incident.type} · {incident.location}</strong>
+              <span style={{color:incident.priority===1?"#f87171":"#fbbf24"}}>
+                PRIORITY {incident.priority}
+              </span>
+            </div>
+
+            <p style={{color:"#94a3b8"}}>{incident.description}</p>
+            <small>Status: {incident.status}</small>
+            {incident.assignedVehicle &&
+              <p>Assigned: {incident.assignedVehicle}</p>
+            }
+
+            <div style={{
+              display:"flex",
+              gap:8,
+              flexWrap:"wrap",
+              marginTop:12
+            }}>
+              {incident.status==="REPORTED" &&
+                <button style={button} onClick={()=>dispatch(incident.id)}>
+                  Dispatch vehicle
+                </button>
+              }
+              <select value={incident.status}
+                onChange={e=>changeStatus(incident.id,e.target.value)}
+                style={{...field,width:"auto",margin:0}}>
+                {statusOptions.map(s=><option key={s}>{s}</option>)}
+              </select>
+            </div>
+          </article>
+        ))}
+      </section>
+
+      <section style={{...panel,marginTop:18}}>
+        <h2>Emergency Route Recommendations</h2>
+        <p style={{color:"#94a3b8",fontSize:12}}>
+          Illustrative route data only; connect a routing provider for real roads.
+        </p>
+        {bestRoutes.map(r=>(
+          <div key={r.name} style={{
+            display:"flex",
+            justifyContent:"space-between",
+            padding:12,
+            background:"#0f1929",
+            borderRadius:8,
+            marginTop:8
+          }}>
+            <strong>{r.name}</strong>
+            <span>{r.duration} min · {r.congestion}% congestion</span>
+          </div>
+        ))}
+      </section>
+
+      <p style={{color:"#64748b",fontSize:12,marginTop:20}}>
+        Demonstration dispatch system. Not connected to real emergency services,
+        vehicles, traffic signals or emergency communications.
+      </p>
+    </main>
+  );
+}
+
+function Metric({label,value}) {
+  return (
+    <div style={{
+      background:"#172235",
+      padding:18,
+      borderRadius:12,
+      border:"1px solid #29384e"
+    }}>
+      <div style={{fontSize:12,color:"#94a3b8"}}>{label}</div>
+      <strong style={{fontSize:28,display:"block",marginTop:8}}>{value}</strong>
+    </div>
+  );
+}
+
+const field = {
+  display:"block",
+  width:"100%",
+  boxSizing:"border-box",
+  margin:"8px 0 16px",
+  padding:12,
+  background:"#0f1929",
+  border:"1px solid #475569",
+  borderRadius:8,
+  color:"white"
+};
+
+
+========== src\phase3\emergencyEngine.js ==========
+const PRIORITY = {
+  FIRE: 1,
+  MEDICAL: 1,
+  ACCIDENT: 2,
+  FLOOD: 2,
+  ROAD_BLOCK: 3
+};
+
+export function createIncident(data) {
+  const incident = {
+    id: `INC-${Date.now()}-${Math.floor(Math.random()*999)}`,
+    type: data.type,
+    location: data.location.trim(),
+    description: data.description.trim(),
+    priority: PRIORITY[data.type] || 3,
+    status: "REPORTED",
+    createdAt: new Date().toISOString(),
+    assignedVehicle: null,
+    responseNotes: []
+  };
+
+  return incident;
+}
+
+export function assignEmergencyVehicle(incident, vehicles) {
+  const required = incident.type === "FIRE" ? "FIRE_TRUCK" : "AMBULANCE";
+
+  const vehicle = vehicles.find(v =>
+    v.type === required && v.status === "AVAILABLE"
+  );
+
+  if (!vehicle) return null;
+
+  return {
+    ...vehicle,
+    status: "DISPATCHED",
+    incidentId: incident.id
+  };
+}
+
+export function prioritizeIncidents(incidents) {
+  return [...incidents].sort((a,b) =>
+    a.priority - b.priority ||
+    new Date(a.createdAt) - new Date(b.createdAt)
+  );
+}
+
+export function updateIncidentStatus(incidents, id, status) {
+  const allowed = [
+    "REPORTED",
+    "DISPATCHED",
+    "RESPONDING",
+    "ON_SCENE",
+    "RESOLVED"
+  ];
+
+  if (!allowed.includes(status)) return incidents;
+
+  return incidents.map(item =>
+    item.id === id ? {...item, status} : item
+  );
+}
+
+export function emergencySummary(incidents) {
+  return {
+    total: incidents.length,
+    active: incidents.filter(i => i.status !== "RESOLVED").length,
+    critical: incidents.filter(i => i.priority === 1 && i.status !== "RESOLVED").length,
+    resolved: incidents.filter(i => i.status === "RESOLVED").length
+  };
+}
+
+export function recommendEmergencyRoute(routes = []) {
+  return routes
+    .filter(r =>
+      Number.isFinite(Number(r.duration)) &&
+      Number.isFinite(Number(r.congestion))
+    )
+    .map(r => ({
+      ...r,
+      duration: Number(r.duration),
+      congestion: Number(r.congestion)
+    }))
+    .sort((a,b) => a.duration - b.duration);
+}
+
+
+========== src\phase4\InfrastructureDashboard.jsx ==========
+import React, { useMemo, useState } from "react";
+import {
+  initialParkingLots,
+  initialAssets,
+  getParkingSummary,
+  reserveParking,
+  cancelParking,
+  updateAssetStatus,
+  addMaintenanceReport
+} from "./infrastructureEngine";
+
+const styles = {
+  page: { minHeight: "100vh", background: "#080d18", color: "#e7edf8", fontFamily: "Inter, Segoe UI, sans-serif", padding: "28px", boxSizing: "border-box" },
+  container: { maxWidth: "1400px", margin: "auto" },
+  muted: { color: "#8492a9" },
+  card: { background: "#111a2a", border: "1px solid #26354b", borderRadius: "14px", padding: "20px" },
+  grid: { display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(210px,1fr))", gap: "14px", margin: "20px 0" },
+  button: { background: "#2563eb", color: "white", border: 0, borderRadius: "8px", padding: "10px 14px", cursor: "pointer", fontWeight: 700 },
+  input: { background: "#0b1322", color: "#e7edf8", border: "1px solid #34445c", borderRadius: "8px", padding: "11px", width: "100%", boxSizing: "border-box" },
+  table: { width: "100%", borderCollapse: "collapse", minWidth: "650px" },
+  cell: { padding: "13px 10px", borderBottom: "1px solid #26354b", textAlign: "left", fontSize: "13px" },
+  badge: { display: "inline-block", padding: "5px 9px", borderRadius: "20px", background: "#1d3550", fontSize: "11px", fontWeight: 700 }
+};
+
+function Metric({ label, value, detail }) {
+  return <div style={styles.card}>
+    <div style={styles.muted}>{label}</div>
+    <div style={{ fontSize: "30px", fontWeight: 800, margin: "12px 0 5px" }}>{value}</div>
+    <small style={styles.muted}>{detail}</small>
+  </div>;
+}
+
+export default function InfrastructureDashboard() {
+  const [lots, setLots] = useState(initialParkingLots);
+  const [assets, setAssets] = useState(initialAssets);
+  const [filter, setFilter] = useState("ALL");
+  const [area, setArea] = useState("ALL");
+  const [report, setReport] = useState({ name: "", category: "STREETLIGHT", area: "Central District", priority: "MEDIUM" });
+  const [message, setMessage] = useState("");
+
+  const summary = useMemo(() => getParkingSummary(lots), [lots]);
+
+  const visibleLots = lots.filter(lot =>
+    (filter === "ALL" || lot.type === filter) &&
+    (area === "ALL" || lot.area === area)
+  );
+
+  const operational = assets.filter(a => a.status === "OPERATIONAL").length;
+  const faults = assets.filter(a => a.status === "FAULT").length;
+  const maintenance = assets.filter(a => a.status === "MAINTENANCE").length;
+
+  function notify(text) {
+    setMessage(text);
+    window.setTimeout(() => setMessage(""), 3000);
+  }
+
+  function handleReserve(lot) {
+    if (lot.occupied >= lot.capacity) return notify("No parking slots available.");
+    setLots(current => reserveParking(current, lot.id));
+    notify(`Demo reservation created at ${lot.name}.`);
+  }
+
+  function handleCancel(lot) {
+    if (lot.occupied <= 0) return;
+    setLots(current => cancelParking(current, lot.id));
+    notify(`One demo parking slot released at ${lot.name}.`);
+  }
+
+  function submitReport(event) {
+    event.preventDefault();
+    if (!report.name.trim()) return notify("Enter an infrastructure issue name.");
+    setAssets(current => addMaintenanceReport(current, report));
+    setReport({ name: "", category: "STREETLIGHT", area: "Central District", priority: "MEDIUM" });
+    notify("Demo maintenance issue added.");
+  }
+
+  return <main style={styles.page}>
+    <div style={styles.container}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 15 }}>
+        <div>
+          <div style={{ color: "#60a5fa", fontWeight: 800, letterSpacing: 2, fontSize: 12 }}>CITYSMART / PHASE 04</div>
+          <h1 style={{ fontSize: "clamp(28px,4vw,42px)", margin: "10px 0" }}>Smart Parking & Infrastructure</h1>
+          <p style={styles.muted}>City asset visibility, parking availability and maintenance operations.</p>
+        </div>
+        <span style={{ ...styles.badge, background: "#49351b", color: "#fbbf24" }}>DEMO SIMULATION</span>
+      </div>
+
+      {message && <div style={{ ...styles.card, marginTop: 15, borderColor: "#2563eb" }}>{message}</div>}
+
+      <div style={styles.grid}>
+        <Metric label="Total Parking Capacity" value={summary.capacity} detail="Across demo parking locations" />
+        <Metric label="Available Parking" value={summary.available} detail={`${summary.occupancy}% occupancy`} />
+        <Metric label="EV Charging Available" value={summary.evAvailable} detail={`${summary.evTotal} demo charging points`} />
+        <Metric label="Operational Assets" value={operational} detail={`${assets.length} tracked demo assets`} />
+        <Metric label="Fault Alerts" value={faults} detail="Assets requiring attention" />
+        <Metric label="Under Maintenance" value={maintenance} detail="Maintenance status" />
+      </div>
+
+      <section style={{ ...styles.card, marginBottom: 20 }}>
+        <h2>Parking Occupancy Overview</h2>
+        <div style={{ height: 13, background: "#25344b", borderRadius: 20, overflow: "hidden", margin: "15px 0" }}>
+          <div style={{ height: "100%", width: `${summary.occupancy}%`, background: "#38bdf8", borderRadius: 20 }} />
+        </div>
+        <div style={{ display: "flex", justifyContent: "space-between", ...styles.muted, fontSize: 13 }}>
+          <span>{summary.occupied} occupied</span><span>{summary.available} available</span>
+        </div>
+      </section>
+
+      <section style={{ ...styles.card, marginBottom: 20 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+          <h2>Smart Parking Locations</h2>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <select style={styles.input} value={filter} onChange={e => setFilter(e.target.value)}>
+              <option value="ALL">All parking types</option>
+              <option value="PUBLIC">Public</option>
+              <option value="PRIVATE">Private</option>
+            </select>
+            <select style={styles.input} value={area} onChange={e => setArea(e.target.value)}>
+              <option value="ALL">All areas</option>
+              {[...new Set(lots.map(l => l.area))].map(a => <option key={a}>{a}</option>)}
+            </select>
+          </div>
+        </div>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(245px,1fr))", gap: 14, marginTop: 16 }}>
+          {visibleLots.map(lot => {
+            const available = lot.capacity - lot.occupied;
+            return <div key={lot.id} style={{ background: "#0b1322", padding: 16, borderRadius: 12, border: "1px solid #26354b" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                <strong>{lot.name}</strong><span style={styles.badge}>{lot.type}</span>
+              </div>
+              <p style={styles.muted}>{lot.area} · {lot.id}</p>
+              <div style={{ fontSize: 27, fontWeight: 800, color: available ? "#4ade80" : "#f87171" }}>{available} <small style={styles.muted}>available</small></div>
+              <p style={styles.muted}>{lot.occupied} occupied / {lot.capacity} total</p>
+              <div style={{ height: 8, background: "#26354b", borderRadius: 20, overflow: "hidden" }}>
+                <div style={{ height: "100%", width: `${lot.occupied / lot.capacity * 100}%`, background: "#38bdf8" }} />
+              </div>
+              <p style={{ fontSize: 13 }}>EV charging: {lot.ev - lot.evOccupied} / {lot.ev} available</p>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button style={styles.button} disabled={!available} onClick={() => handleReserve(lot)}>Reserve demo slot</button>
+                <button style={{ ...styles.button, background: "#334155" }} disabled={!lot.occupied} onClick={() => handleCancel(lot)}>Release slot</button>
+              </div>
+            </div>;
+          })}
+        </div>
+        {!visibleLots.length && <p style={styles.muted}>No parking locations match this filter.</p>}
+      </section>
+
+      <section style={{ ...styles.card, marginBottom: 20 }}>
+        <h2>Infrastructure Asset Monitoring</h2>
+        <p style={styles.muted}>Track streetlights, roads and traffic signals in the demo city.</p>
+        <div style={{ overflowX: "auto" }}>
+          <table style={styles.table}>
+            <thead><tr>{["Asset", "Category", "Area", "Priority", "Status", "Update"].map(h => <th key={h} style={styles.cell}>{h}</th>)}</tr></thead>
+            <tbody>
+              {assets.map(asset => <tr key={asset.id}>
+                <td style={styles.cell}><strong>{asset.name}</strong><br /><small style={styles.muted}>{asset.id}</small></td>
+                <td style={styles.cell}>{asset.category}</td>
+                <td style={styles.cell}>{asset.area}</td>
+                <td style={styles.cell}>{asset.priority}</td>
+                <td style={styles.cell}><span style={styles.badge}>{asset.status}</span></td>
+                <td style={styles.cell}>
+                  <select style={styles.input} value={asset.status} onChange={e => setAssets(current => updateAssetStatus(current, asset.id, e.target.value))}>
+                    <option>OPERATIONAL</option><option>FAULT</option><option>MAINTENANCE</option>
+                  </select>
+                </td>
+              </tr>)}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section style={styles.card}>
+        <h2>Report Infrastructure Issue</h2>
+        <p style={styles.muted}>Create a demo maintenance report and add it to the asset list.</p>
+        <form onSubmit={submitReport} style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(180px,1fr))", gap: 12 }}>
+          <input style={styles.input} placeholder="Issue / asset name" value={report.name} onChange={e => setReport({ ...report, name: e.target.value })} required />
+          <select style={styles.input} value={report.category} onChange={e => setReport({ ...report, category: e.target.value })}>
+            <option>STREETLIGHT</option><option>TRAFFIC SIGNAL</option><option>ROAD</option><option>EV CHARGER</option>
+          </select>
+          <select style={styles.input} value={report.area} onChange={e => setReport({ ...report, area: e.target.value })}>
+            <option>Central District</option><option>Market District</option><option>North District</option><option>Green District</option><option>Business District</option>
+          </select>
+          <select style={styles.input} value={report.priority} onChange={e => setReport({ ...report, priority: e.target.value })}>
+            <option>LOW</option><option>MEDIUM</option><option>HIGH</option><option>CRITICAL</option>
+          </select>
+          <button style={styles.button} type="submit">Submit maintenance report</button>
+        </form>
+      </section>
+
+      <footer style={{ ...styles.muted, padding: "25px 0", fontSize: 12 }}>
+        CitySmart Phase 4 · Standalone demo module · Changes are in-memory and reset on refresh. Not connected to physical parking sensors, EV chargers or city infrastructure.
+      </footer>
+    </div>
+  </main>;
+}
+
+
+========== src\phase4\infrastructureEngine.js ==========
+export const initialParkingLots = [
+  { id: "P-01", name: "Central Plaza Parking", area: "Central District", capacity: 120, occupied: 86, type: "PUBLIC", ev: 12, evOccupied: 8 },
+  { id: "P-02", name: "Market Street Parking", area: "Market District", capacity: 80, occupied: 62, type: "PUBLIC", ev: 8, evOccupied: 3 },
+  { id: "P-03", name: "Business Hub Parking", area: "Business District", capacity: 150, occupied: 91, type: "PRIVATE", ev: 20, evOccupied: 11 },
+  { id: "P-04", name: "Parkside Parking", area: "Green District", capacity: 60, occupied: 24, type: "PUBLIC", ev: 6, evOccupied: 2 }
+];
+
+export const initialAssets = [
+  { id: "A-101", name: "Central Avenue Streetlight", category: "STREETLIGHT", area: "Central District", status: "OPERATIONAL", priority: "LOW" },
+  { id: "A-102", name: "Market Road Traffic Signal", category: "TRAFFIC SIGNAL", area: "Market District", status: "MAINTENANCE", priority: "HIGH" },
+  { id: "A-103", name: "North Road Surface", category: "ROAD", area: "North District", status: "OPERATIONAL", priority: "LOW" },
+  { id: "A-104", name: "Parkside Streetlight", category: "STREETLIGHT", area: "Green District", status: "FAULT", priority: "MEDIUM" },
+  { id: "A-105", name: "Business Hub Signal", category: "TRAFFIC SIGNAL", area: "Business District", status: "OPERATIONAL", priority: "LOW" }
+];
+
+export function getParkingSummary(lots) {
+  const capacity = lots.reduce((sum, lot) => sum + lot.capacity, 0);
+  const occupied = lots.reduce((sum, lot) => sum + lot.occupied, 0);
+  const evTotal = lots.reduce((sum, lot) => sum + lot.ev, 0);
+  const evOccupied = lots.reduce((sum, lot) => sum + lot.evOccupied, 0);
+
+  return {
+    capacity,
+    occupied,
+    available: capacity - occupied,
+    occupancy: capacity ? Math.round((occupied / capacity) * 100) : 0,
+    evTotal,
+    evAvailable: evTotal - evOccupied
+  };
+}
+
+export function reserveParking(lots, lotId) {
+  return lots.map(lot => {
+    if (lot.id !== lotId || lot.occupied >= lot.capacity) return lot;
+    return { ...lot, occupied: lot.occupied + 1 };
+  });
+}
+
+export function cancelParking(lots, lotId) {
+  return lots.map(lot => {
+    if (lot.id !== lotId || lot.occupied <= 0) return lot;
+    return { ...lot, occupied: lot.occupied - 1 };
+  });
+}
+
+export function updateAssetStatus(assets, assetId, status) {
+  return assets.map(asset =>
+    asset.id === assetId ? { ...asset, status } : asset
+  );
+}
+
+export function addMaintenanceReport(assets, report) {
+  const newAsset = {
+    id: `A-${Date.now().toString().slice(-6)}`,
+    ...report,
+    status: "FAULT"
+  };
+  return [newAsset, ...assets];
+}
+
+
+========== src\phase5\EnvironmentDashboard.jsx ==========
+import React, { useMemo, useState } from "react";
+import {
+  initialEnvironment,
+  getAqiLabel,
+  getFloodRisk,
+  getEnvironmentSummary,
+  updateEnvironmentArea
+} from "./environmentEngine";
+
+const css = {
+  page: { minHeight: "100vh", background: "#07111b", color: "#e5edf5", padding: 28, fontFamily: "Inter, Segoe UI, sans-serif", boxSizing: "border-box" },
+  wrap: { maxWidth: 1400, margin: "auto" },
+  muted: { color: "#91a4b8" },
+  card: { background: "#101f2d", border: "1px solid #263c50", borderRadius: 14, padding: 20 },
+  grid: { display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(190px,1fr))", gap: 14, margin: "20px 0" },
+  input: { background: "#091724", color: "#e5edf5", border: "1px solid #38516a", borderRadius: 8, padding: 10, width: "100%", boxSizing: "border-box" },
+  button: { background: "#0e7490", color: "white", padding: "10px 15px", border: 0, borderRadius: 8, cursor: "pointer", fontWeight: 700 },
+  cell: { padding: 12, borderBottom: "1px solid #263c50", textAlign: "left", fontSize: 13 }
+};
+
+function Metric({ title, value, detail }) {
+  return <div style={css.card}>
+    <div style={css.muted}>{title}</div>
+    <div style={{ fontSize: 30, fontWeight: 800, margin: "12px 0 5px" }}>{value}</div>
+    <small style={css.muted}>{detail}</small>
+  </div>;
+}
+
+export default function EnvironmentDashboard() {
+  const [areas, setAreas] = useState(initialEnvironment);
+  const [selected, setSelected] = useState("ENV-01");
+  const [message, setMessage] = useState("");
+
+  const summary = useMemo(() => getEnvironmentSummary(areas), [areas]);
+  const selectedArea = areas.find(a => a.id === selected) || areas[0];
+
+  const alerts = areas.flatMap(area => {
+    const items = [];
+    if (area.aqi > 150) items.push({ area: area.area, level: "HIGH", text: "Air pollution level is high." });
+    else if (area.aqi > 100) items.push({ area: area.area, level: "MEDIUM", text: "Air quality needs attention." });
+
+    const flood = getFloodRisk(area.rainfall, area.drainage);
+    if (flood.label === "HIGH") items.push({ area: area.area, level: "HIGH", text: "Elevated simulated flood risk." });
+    return items;
+  });
+
+  function changeValue(field, value) {
+    const numeric = Number(value);
+    setAreas(current => updateEnvironmentArea(current, selected, { [field]: numeric }));
+  }
+
+  function resetData() {
+    setAreas(initialEnvironment);
+    setMessage("Demo environmental values restored.");
+  }
+
+  return <main style={css.page}>
+    <div style={css.wrap}>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 15, flexWrap: "wrap", alignItems: "center" }}>
+        <div>
+          <div style={{ color: "#2dd4bf", fontSize: 12, letterSpacing: 2, fontWeight: 800 }}>CITYSMART / PHASE 05</div>
+          <h1 style={{ fontSize: "clamp(28px,4vw,42px)", margin: "10px 0" }}>Environmental Intelligence</h1>
+          <p style={css.muted}>Air quality, climate indicators, flood-risk estimation and green-city analytics.</p>
+        </div>
+        <span style={{ background: "#49351b", color: "#fbbf24", padding: "7px 12px", borderRadius: 20, fontSize: 11, fontWeight: 800 }}>DEMO SIMULATION</span>
+      </div>
+
+      <div style={css.grid}>
+        <Metric title="Average AQI" value={summary.averageAqi} detail={getAqiLabel(summary.averageAqi).label} />
+        <Metric title="Average Temperature" value={`${summary.averageTemperature}°C`} detail="Demo area average" />
+        <Metric title="Average Green Coverage" value={`${summary.averageTrees}%`} detail="Illustrative tree coverage" />
+        <Metric title="High Pollution Alerts" value={summary.highPollution} detail="Areas with AQI above 150" />
+        <Metric title="High Flood Risk Areas" value={summary.highFloodRisk} detail="Based on demo rainfall/drainage score" />
+      </div>
+
+      <section style={{ ...css.card, marginBottom: 20 }}>
+        <h2>City Environmental Overview</h2>
+        <p style={css.muted}>Select a district to inspect and adjust its illustrative environmental readings.</p>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(210px,1fr))", gap: 12, marginTop: 15 }}>
+          {areas.map(area => {
+            const aqi = getAqiLabel(area.aqi);
+            const flood = getFloodRisk(area.rainfall, area.drainage);
+            return <button key={area.id} onClick={() => setSelected(area.id)} style={{
+              textAlign: "left", padding: 16, borderRadius: 12, cursor: "pointer",
+              background: selected === area.id ? "#17354a" : "#091724",
+              border: selected === area.id ? "1px solid #2dd4bf" : "1px solid #263c50",
+              color: "#e5edf5"
+            }}>
+              <strong>{area.area}</strong>
+              <div style={{ marginTop: 12, fontSize: 25, fontWeight: 800, color: aqi.color }}>{area.aqi} AQI</div>
+              <small style={css.muted}>{aqi.label}</small>
+              <div style={{ marginTop: 12, fontSize: 13 }}>Flood risk: <strong>{flood.label}</strong></div>
+            </button>;
+          })}
+        </div>
+      </section>
+
+      <section style={{ ...css.card, marginBottom: 20 }}>
+        <h2>District Environmental Details</h2>
+        <h3 style={{ color: "#2dd4bf" }}>{selectedArea.area}</h3>
+        <div style={css.grid}>
+          <Metric title="AQI" value={selectedArea.aqi} detail={getAqiLabel(selectedArea.aqi).label} />
+          <Metric title="PM2.5" value={`${selectedArea.pm25} µg/m³`} detail="Illustrative particulate reading" />
+          <Metric title="PM10" value={`${selectedArea.pm10} µg/m³`} detail="Illustrative particulate reading" />
+          <Metric title="CO₂" value={`${selectedArea.co2} ppm`} detail="Illustrative concentration" />
+          <Metric title="Temperature" value={`${selectedArea.temperature}°C`} detail="Demo reading" />
+          <Metric title="Humidity" value={`${selectedArea.humidity}%`} detail="Demo reading" />
+          <Metric title="Rainfall" value={`${selectedArea.rainfall} mm`} detail="Demo rainfall input" />
+          <Metric title="Wind Speed" value={`${selectedArea.wind} km/h`} detail="Demo reading" />
+        </div>
+        <h3>Flood Risk Assessment</h3>
+        <p style={css.muted}>Estimated score: {getFloodRisk(selectedArea.rainfall, selectedArea.drainage).score}/100 · {getFloodRisk(selectedArea.rainfall, selectedArea.drainage).label}</p>
+        <div style={{ height: 12, background: "#263c50", borderRadius: 20, overflow: "hidden" }}>
+          <div style={{ height: "100%", width: `${getFloodRisk(selectedArea.rainfall, selectedArea.drainage).score}%`, background: "#38bdf8" }} />
+        </div>
+        <p style={css.muted}>This is a simple demonstration score, not a validated flood prediction.</p>
+      </section>
+
+      <section style={{ ...css.card, marginBottom: 20 }}>
+        <h2>Environmental Scenario Simulator</h2>
+        <p style={css.muted}>Change demo inputs and see the district indicators and alerts recalculate.</p>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(180px,1fr))", gap: 14 }}>
+          {[
+            ["aqi", "Air Quality Index", 0, 500],
+            ["pm25", "PM2.5", 0, 500],
+            ["pm10", "PM10", 0, 600],
+            ["co2", "CO₂ ppm", 250, 2000],
+            ["temperature", "Temperature °C", -10, 60],
+            ["humidity", "Humidity %", 0, 100],
+            ["rainfall", "Rainfall mm", 0, 300],
+            ["wind", "Wind speed km/h", 0, 150],
+            ["trees", "Tree coverage %", 0, 100],
+            ["drainage", "Drainage capacity %", 0, 100]
+          ].map(([field, label, min, max]) => (
+            <label key={field} style={{ fontSize: 13, color: "#a9bbce" }}>
+              {label}
+              <input style={{ ...css.input, marginTop: 7 }} type="number" min={min} max={max}
+                value={selectedArea[field]}
+                onChange={e => changeValue(field, Math.max(min, Math.min(max, Number(e.target.value))))} />
+            </label>
+          ))}
+        </div>
+        <button style={{ ...css.button, marginTop: 16 }} onClick={resetData}>Reset demo readings</button>
+        {message && <p style={{ color: "#2dd4bf" }}>{message}</p>}
+      </section>
+
+      <section style={{ ...css.card, marginBottom: 20 }}>
+        <h2>Environmental Alerts</h2>
+        {alerts.length === 0 ? <p style={css.muted}>No threshold alerts in the current demo readings.</p> :
+          alerts.map((alert, index) => <div key={index} style={{ padding: 14, marginTop: 10, background: "#091724", borderRadius: 10, borderLeft: `4px solid ${alert.level === "HIGH" ? "#f87171" : "#facc15"}` }}>
+            <strong>{alert.level} · {alert.area}</strong>
+            <p style={css.muted}>{alert.text}</p>
+          </div>)}
+      </section>
+
+      <section style={css.card}>
+        <h2>Green City Analytics</h2>
+        <div style={{ overflowX: "auto" }}>
+          <table style={{ width: "100%", borderCollapse: "collapse" }}>
+            <thead><tr>{["District", "Tree Coverage", "Rainfall", "Drainage", "Flood Risk"].map(x => <th key={x} style={css.cell}>{x}</th>)}</tr></thead>
+            <tbody>{areas.map(area => <tr key={area.id}>
+              <td style={css.cell}>{area.area}</td>
+              <td style={css.cell}>{area.trees}%</td>
+              <td style={css.cell}>{area.rainfall} mm</td>
+              <td style={css.cell}>{area.drainage}%</td>
+              <td style={css.cell}>{getFloodRisk(area.rainfall, area.drainage).label}</td>
+            </tr>)}</tbody>
+          </table>
+        </div>
+      </section>
+
+      <footer style={{ ...css.muted, padding: "25px 0", fontSize: 12 }}>
+        CitySmart Phase 5 · Standalone demo module · Values are illustrative and reset on refresh. No live weather, AQI, flood sensors or external environmental APIs are connected.
+      </footer>
+    </div>
+  </main>;
+}
+
+
+========== src\phase5\environmentEngine.js ==========
+export const initialEnvironment = [
+  { id: "ENV-01", area: "Central District", aqi: 72, pm25: 21, pm10: 39, co2: 420, temperature: 31, humidity: 64, rainfall: 8, wind: 12, trees: 28, drainage: 72 },
+  { id: "ENV-02", area: "Market District", aqi: 156, pm25: 61, pm10: 104, co2: 590, temperature: 33, humidity: 58, rainfall: 12, wind: 8, trees: 12, drainage: 48 },
+  { id: "ENV-03", area: "Business District", aqi: 112, pm25: 43, pm10: 78, co2: 510, temperature: 32, humidity: 61, rainfall: 18, wind: 10, trees: 19, drainage: 65 },
+  { id: "ENV-04", area: "Green District", aqi: 42, pm25: 11, pm10: 24, co2: 390, temperature: 29, humidity: 70, rainfall: 24, wind: 15, trees: 68, drainage: 88 },
+  { id: "ENV-05", area: "North District", aqi: 91, pm25: 29, pm10: 51, co2: 455, temperature: 30, humidity: 67, rainfall: 36, wind: 9, trees: 35, drainage: 55 }
+];
+
+export function getAqiLabel(aqi) {
+  if (aqi <= 50) return { label: "GOOD", color: "#4ade80" };
+  if (aqi <= 100) return { label: "MODERATE", color: "#facc15" };
+  if (aqi <= 150) return { label: "UNHEALTHY FOR SENSITIVE GROUPS", color: "#fb923c" };
+  if (aqi <= 200) return { label: "UNHEALTHY", color: "#f87171" };
+  if (aqi <= 300) return { label: "VERY UNHEALTHY", color: "#c084fc" };
+  return { label: "HAZARDOUS", color: "#ef4444" };
+}
+
+export function getFloodRisk(rainfall, drainage) {
+  const riskScore = Math.max(0, Math.min(100,
+    Math.round(rainfall * 1.5 + (100 - drainage) * 0.55)
+  ));
+
+  if (riskScore >= 75) return { score: riskScore, label: "HIGH" };
+  if (riskScore >= 45) return { score: riskScore, label: "MEDIUM" };
+  return { score: riskScore, label: "LOW" };
+}
+
+export function getEnvironmentSummary(areas) {
+  const count = areas.length || 1;
+  return {
+    averageAqi: Math.round(areas.reduce((s, a) => s + a.aqi, 0) / count),
+    averageTemperature: (areas.reduce((s, a) => s + a.temperature, 0) / count).toFixed(1),
+    averageTrees: Math.round(areas.reduce((s, a) => s + a.trees, 0) / count),
+    highPollution: areas.filter(a => a.aqi > 150).length,
+    highFloodRisk: areas.filter(a => getFloodRisk(a.rainfall, a.drainage).label === "HIGH").length
+  };
+}
+
+export function updateEnvironmentArea(areas, id, changes) {
+  return areas.map(area => area.id === id ? { ...area, ...changes } : area);
+}
+
+
+========== src\phase6\CityAssistantDashboard.jsx ==========
+import React, { useMemo, useState } from "react";
+import {
+  citySnapshot,
+  getCityHealth,
+  getCityRecommendations,
+  answerCityQuestion
+} from "./cityAssistantEngine";
+
+const styles = {
+  page: { minHeight: "100vh", background: "#080d18", color: "#e6edf8", fontFamily: "Inter, Segoe UI, sans-serif", padding: 26, boxSizing: "border-box" },
+  wrap: { maxWidth: 1400, margin: "auto" },
+  muted: { color: "#91a0b6" },
+  card: { background: "#111a2a", border: "1px solid #29384e", borderRadius: 14, padding: 19 },
+  grid: { display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(185px,1fr))", gap: 14, margin: "20px 0" },
+  button: { background: "#2563eb", color: "white", border: 0, borderRadius: 9, padding: "11px 15px", cursor: "pointer", fontWeight: 700 },
+  input: { background: "#0a1424", color: "#e6edf8", border: "1px solid #34445d", borderRadius: 9, padding: 12, width: "100%", boxSizing: "border-box" }
+};
+
+const prompts = [
+  "Give me the overall city status",
+  "Which areas have traffic congestion?",
+  "How many parking slots are available?",
+  "Show emergency incident status",
+  "Which areas have high pollution?",
+  "Give me city recommendations"
+];
+
+function Metric({ title, value, detail }) {
+  return <div style={styles.card}>
+    <div style={styles.muted}>{title}</div>
+    <div style={{ fontSize: 29, fontWeight: 800, margin: "12px 0 5px" }}>{value}</div>
+    <small style={styles.muted}>{detail}</small>
+  </div>;
+}
+
+export default function CityAssistantDashboard() {
+  const [question, setQuestion] = useState("");
+  const [messages, setMessages] = useState([
+    { role: "assistant", text: "Hello! I'm the CitySmart Assistant. Ask me about traffic, parking, emergencies, pollution, infrastructure or city health." }
+  ]);
+
+  const health = useMemo(() => getCityHealth(), []);
+  const recommendations = useMemo(() => getCityRecommendations(), []);
+
+  function sendMessage(value = question) {
+    const clean = value.trim();
+    if (!clean) return;
+
+    const response = answerCityQuestion(clean);
+    setMessages(current => [
+      ...current,
+      { role: "user", text: clean },
+      { role: "assistant", text: response }
+    ]);
+    setQuestion("");
+  }
+
+  return <main style={styles.page}>
+    <div style={styles.wrap}>
+      <header style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 15 }}>
+        <div>
+          <div style={{ color: "#60a5fa", fontSize: 12, fontWeight: 800, letterSpacing: 2 }}>CITYSMART / PHASE 06</div>
+          <h1 style={{ fontSize: "clamp(28px,4vw,42px)", margin: "10px 0" }}>AI City Command Center</h1>
+          <p style={styles.muted}>Conversational city intelligence across connected demo modules.</p>
+        </div>
+        <span style={{ background: "#49351b", color: "#fbbf24", padding: "7px 12px", borderRadius: 20, fontSize: 11, fontWeight: 800 }}>RULE-BASED DEMO</span>
+      </header>
+
+      <section style={styles.grid}>
+        <Metric title="City Health Score" value={`${health.score}/100`} detail={health.status} />
+        <Metric title="Traffic Congestion" value={`${citySnapshot.traffic.congestion}%`} detail={citySnapshot.traffic.status} />
+        <Metric title="Available Parking" value={citySnapshot.parking.available} detail="Demo parking slots" />
+        <Metric title="Active Emergencies" value={citySnapshot.emergency.activeIncidents} detail="Demo incidents" />
+        <Metric title="Average AQI" value={citySnapshot.environment.averageAqi} detail="Demo environmental reading" />
+        <Metric title="Infrastructure Faults" value={citySnapshot.infrastructure.faults} detail="Demo assets" />
+      </section>
+
+      <section style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(min(100%,350px),1fr))", gap: 18 }}>
+        <div style={styles.card}>
+          <h2 style={{ marginTop: 0 }}>City Assistant</h2>
+          <p style={styles.muted}>Ask a question using natural language.</p>
+          <div style={{ height: 350, overflowY: "auto", background: "#091321", borderRadius: 10, padding: 12, display: "flex", flexDirection: "column", gap: 12 }}>
+            {messages.map((msg, index) => <div key={index} style={{
+              alignSelf: msg.role === "user" ? "flex-end" : "flex-start",
+              maxWidth: "90%", padding: 12, borderRadius: 12,
+              background: msg.role === "user" ? "#164e8a" : "#1b2a3c",
+              whiteSpace: "pre-wrap", lineHeight: 1.5, fontSize: 14
+            }}>
+              <small style={{ display: "block", opacity: 0.7, marginBottom: 5 }}>{msg.role === "user" ? "YOU" : "CITYSMART ASSISTANT"}</small>
+              {msg.text}
+            </div>)}
+          </div>
+          <form onSubmit={e => { e.preventDefault(); sendMessage(); }} style={{ display: "flex", gap: 8, marginTop: 12 }}>
+            <input style={styles.input} value={question} onChange={e => setQuestion(e.target.value)} placeholder="Ask about your city..." />
+            <button style={styles.button} type="submit">Send</button>
+          </form>
+          <h3>Quick Questions</h3>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            {prompts.map(prompt => <button key={prompt} onClick={() => sendMessage(prompt)} style={{ ...styles.button, background: "#25364c", fontSize: 12 }}>{prompt}</button>)}
+          </div>
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+          <section style={styles.card}>
+            <h2 style={{ marginTop: 0 }}>City Intelligence Summary</h2>
+            {[
+              ["Traffic", `${citySnapshot.traffic.congestion}% congestion indicator`],
+              ["Emergency", `${citySnapshot.emergency.pendingIncidents} pending incidents`],
+              ["Parking", `${citySnapshot.parking.available} available slots`],
+              ["Environment", `${citySnapshot.environment.highPollutionAreas.length} pollution alert area(s)`],
+              ["Infrastructure", `${citySnapshot.infrastructure.faults} asset fault(s)`]
+            ].map(([label, value]) => <div key={label} style={{ padding: "12px 0", borderBottom: "1px solid #29384e" }}>
+              <strong>{label}</strong><div style={styles.muted}>{value}</div>
+            </div>)}
+          </section>
+
+          <section style={styles.card}>
+            <h2 style={{ marginTop: 0 }}>Recommended Actions</h2>
+            {recommendations.map((item, index) => <div key={index} style={{ padding: 12, background: "#0a1424", borderRadius: 9, marginTop: 10 }}>
+              <div style={{ color: item.priority === "CRITICAL" ? "#f87171" : item.priority === "HIGH" ? "#fbbf24" : "#60a5fa", fontSize: 11, fontWeight: 800 }}>{item.priority}</div>
+              <strong>{item.title}</strong>
+              <p style={{ ...styles.muted, marginBottom: 0, fontSize: 13 }}>{item.detail}</p>
+            </div>)}
+          </section>
+        </div>
+      </section>
+
+      <footer style={{ ...styles.muted, padding: "25px 0", fontSize: 12 }}>
+        CitySmart Phase 6 · Standalone prototype. Assistant responses use fixed demo snapshots and keyword matching; not an external LLM and not connected to live Phase 1–5 application data. No real emergency or infrastructure actions are performed.
+      </footer>
+    </div>
+  </main>;
+}
+
+
+========== src\phase6\cityAssistantEngine.js ==========
+export const citySnapshot = {
+  traffic: {
+    status: "MODERATE",
+    congestion: 64,
+    averageSpeed: 28,
+    congestedAreas: ["Market District", "Business District"]
+  },
+  emergency: {
+    activeIncidents: 3,
+    availableAmbulances: 1,
+    pendingIncidents: 2
+  },
+  parking: {
+    totalSlots: 410,
+    occupied: 263,
+    available: 147,
+    evChargingAvailable: 22
+  },
+  infrastructure: {
+    totalAssets: 5,
+    operational: 3,
+    faults: 1,
+    maintenance: 1
+  },
+  environment: {
+    averageAqi: 95,
+    highPollutionAreas: ["Market District"],
+    floodRiskAreas: ["North District"],
+    averageTemperature: 31
+  }
+};
+
+const normalise = value => value.toLowerCase().trim();
+
+export function getCityHealth(data = citySnapshot) {
+  let score = 100;
+  score -= Math.min(25, data.traffic.congestion * 0.2);
+  score -= Math.min(20, data.emergency.pendingIncidents * 5);
+  score -= Math.min(20, data.infrastructure.faults * 8);
+  score -= Math.min(20, data.environment.highPollutionAreas.length * 8);
+  score = Math.max(0, Math.min(100, Math.round(score)));
+
+  return {
+    score,
+    status: score >= 80 ? "HEALTHY" : score >= 60 ? "NEEDS ATTENTION" : "CRITICAL"
+  };
+}
+
+export function getCityRecommendations(data = citySnapshot) {
+  const recommendations = [];
+
+  if (data.traffic.congestion >= 60) {
+    recommendations.push({
+      priority: "HIGH",
+      title: "Traffic congestion",
+      detail: `Review traffic flow around ${data.traffic.congestedAreas.join(" and ")}.`
+    });
+  }
+
+  if (data.emergency.pendingIncidents > 0) {
+    recommendations.push({
+      priority: "CRITICAL",
+      title: "Emergency response",
+      detail: `${data.emergency.pendingIncidents} incidents need response review.`
+    });
+  }
+
+  if (data.infrastructure.faults > 0) {
+    recommendations.push({
+      priority: "MEDIUM",
+      title: "Infrastructure maintenance",
+      detail: `${data.infrastructure.faults} assets are reporting faults.`
+    });
+  }
+
+  if (data.environment.highPollutionAreas.length > 0) {
+    recommendations.push({
+      priority: "HIGH",
+      title: "Air quality",
+      detail: `Review pollution in ${data.environment.highPollutionAreas.join(", ")}.`
+    });
+  }
+
+  if (data.environment.floodRiskAreas.length > 0) {
+    recommendations.push({
+      priority: "HIGH",
+      title: "Flood risk",
+      detail: `Monitor rainfall and drainage in ${data.environment.floodRiskAreas.join(", ")}.`
+    });
+  }
+
+  return recommendations;
+}
+
+export function answerCityQuestion(question, data = citySnapshot) {
+  const q = normalise(question);
+  const health = getCityHealth(data);
+  const recommendations = getCityRecommendations(data);
+
+  if (!q) return "Ask me about traffic, emergencies, parking, pollution, infrastructure or city health.";
+
+  if (q.includes("help") || q.includes("what can you do")) {
+    return "I can summarize city traffic, active emergency incidents, parking availability, infrastructure faults, environmental alerts and overall city health.";
+  }
+
+  if (q.includes("health") || q.includes("overall") || q.includes("city status")) {
+    return `Current demo City Health Score: ${health.score}/100 (${health.status}). There are ${recommendations.length} areas needing attention.`;
+  }
+
+  if (q.includes("traffic") || q.includes("congestion") || q.includes("road")) {
+    return `Demo traffic status is ${data.traffic.status}. Congestion indicator: ${data.traffic.congestion}%. Average simulated speed: ${data.traffic.averageSpeed} km/h. Areas to review: ${data.traffic.congestedAreas.join(", ")}.`;
+  }
+
+  if (q.includes("emergency") || q.includes("ambulance") || q.includes("incident")) {
+    return `There are ${data.emergency.activeIncidents} active demo incidents, ${data.emergency.pendingIncidents} pending response and ${data.emergency.availableAmbulances} available demo ambulance(s).`;
+  }
+
+  if (q.includes("parking") || q.includes("slot") || q.includes("ev charger")) {
+    return `Demo parking availability: ${data.parking.available} of ${data.parking.totalSlots} slots. ${data.parking.occupied} are occupied. Available EV charging points: ${data.parking.evChargingAvailable}.`;
+  }
+
+  if (q.includes("pollution") || q.includes("aqi") || q.includes("air quality")) {
+    return `Average demo AQI: ${data.environment.averageAqi}. Areas needing air-quality review: ${data.environment.highPollutionAreas.join(", ") || "None"}.`;
+  }
+
+  if (q.includes("flood") || q.includes("rain")) {
+    return `Demo flood-risk areas: ${data.environment.floodRiskAreas.join(", ") || "None"}. Review rainfall and drainage readings before taking action.`;
+  }
+
+  if (q.includes("infrastructure") || q.includes("streetlight") || q.includes("maintenance") || q.includes("signal")) {
+    return `There are ${data.infrastructure.totalAssets} tracked demo assets: ${data.infrastructure.operational} operational, ${data.infrastructure.faults} with faults and ${data.infrastructure.maintenance} under maintenance.`;
+  }
+
+  if (q.includes("recommend") || q.includes("suggest") || q.includes("what should")) {
+    return recommendations.length
+      ? recommendations.map(r => `${r.priority}: ${r.title} — ${r.detail}`).join("\n")
+      : "No demo alerts currently need attention.";
+  }
+
+  return "I couldn't identify that topic. Try asking about traffic, emergency incidents, parking, pollution, flood risk, infrastructure or city health.";
+}
+
+
+========== src\phase7\DigitalTwinSimulation.jsx ==========
+import React, { useMemo, useState } from "react";
+import {
+  baseCity,
+  scenarios,
+  applyScenario,
+  calculateCityStatus,
+  compareCities
+} from "./simulationEngine";
+
+const css = {
+  page: { minHeight: "100vh", background: "#080d18", color: "#e6edf8", padding: 26, boxSizing: "border-box", fontFamily: "Inter, Segoe UI, sans-serif" },
+  wrap: { maxWidth: 1400, margin: "auto" },
+  muted: { color: "#91a0b6" },
+  card: { background: "#111a2a", border: "1px solid #29384e", borderRadius: 14, padding: 19 },
+  grid: { display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(185px,1fr))", gap: 14, margin: "18px 0" },
+  button: { background: "#2563eb", color: "white", border: 0, borderRadius: 9, padding: "11px 15px", cursor: "pointer", fontWeight: 700 },
+  secondary: { background: "#29384e", color: "white", border: 0, borderRadius: 9, padding: "10px 14px", cursor: "pointer" },
+  cell: { padding: 12, borderBottom: "1px solid #29384e", textAlign: "left", fontSize: 13 }
+};
+
+function Metric({ title, value, detail }) {
+  return <div style={css.card}>
+    <div style={css.muted}>{title}</div>
+    <div style={{ fontSize: 29, fontWeight: 800, margin: "12px 0 5px" }}>{value}</div>
+    <small style={css.muted}>{detail}</small>
+  </div>;
+}
+
+function Delta({ label, value, suffix = "" }) {
+  const good = label === "Speed" || label === "Road availability" || label === "City health";
+  const positive = value > 0;
+  const color = value === 0 ? "#91a0b6" : (positive === good ? "#4ade80" : "#f87171");
+  return <div style={{ padding: 12, background: "#0a1424", borderRadius: 9 }}>
+    <div style={css.muted}>{label}</div>
+    <strong style={{ color, fontSize: 20 }}>{value > 0 ? "+" : ""}{value}{suffix}</strong>
+  </div>;
+}
+
+export default function DigitalTwinSimulation() {
+  const [city, setCity] = useState({ ...baseCity });
+  const [baseline, setBaseline] = useState({ ...baseCity });
+  const [history, setHistory] = useState([
+    { id: 1, name: "Initial city state", city: { ...baseCity }, time: new Date().toLocaleTimeString() }
+  ]);
+  const [selected, setSelected] = useState("");
+  const [message, setMessage] = useState("");
+
+  const status = useMemo(() => calculateCityStatus(city), [city]);
+  const comparison = useMemo(() => compareCities(baseline, city), [baseline, city]);
+
+  function saveHistory(name, nextCity) {
+    setHistory(current => [
+      ...current,
+      {
+        id: Date.now(),
+        name,
+        city: { ...nextCity },
+        time: new Date().toLocaleTimeString()
+      }
+    ]);
+  }
+
+  function runScenario(id) {
+    const scenario = scenarios.find(item => item.id === id);
+    const nextCity = applyScenario(city, id);
+    setCity(nextCity);
+    setSelected(id);
+    saveHistory(scenario.name, nextCity);
+    setMessage(`${scenario.name} simulation completed.`);
+  }
+
+  function resetSimulation() {
+    const reset = { ...baseCity };
+    setCity(reset);
+    setBaseline(reset);
+    setSelected("");
+    saveHistory("Simulation reset", reset);
+    setMessage("Simulation restored to baseline.");
+  }
+
+  function setNewBaseline() {
+    setBaseline({ ...city });
+    setMessage("Current city state saved as the new comparison baseline.");
+  }
+
+  function restoreSnapshot(snapshot) {
+    setCity({ ...snapshot.city });
+    setSelected("");
+    setMessage(`Restored scenario: ${snapshot.name}`);
+  }
+
+  return <main style={css.page}>
+    <div style={css.wrap}>
+      <header style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 15, flexWrap: "wrap" }}>
+        <div>
+          <div style={{ color: "#a78bfa", fontWeight: 800, letterSpacing: 2, fontSize: 12 }}>CITYSMART / PHASE 07</div>
+          <h1 style={{ fontSize: "clamp(28px,4vw,42px)", margin: "10px 0" }}>Advanced Digital Twin</h1>
+          <p style={css.muted}>Explore city scenarios, simulate disruptions and compare outcomes.</p>
+        </div>
+        <span style={{ background: "#49351b", color: "#fbbf24", padding: "7px 12px", borderRadius: 20, fontSize: 11, fontWeight: 800 }}>SIMULATION MODE</span>
+      </header>
+
+      {message && <div style={{ ...css.card, marginTop: 15, borderColor: "#2563eb" }}>{message}</div>}
+
+      <section style={css.grid}>
+        <Metric title="City Health Score" value={`${status.score}/100`} detail={status.label} />
+        <Metric title="Traffic Congestion" value={`${city.congestion}%`} detail="Simulated congestion indicator" />
+        <Metric title="Average Speed" value={`${city.averageSpeed} km/h`} detail="Simulated average speed" />
+        <Metric title="Road Availability" value={`${city.roadAvailability}%`} detail="Available road capacity indicator" />
+        <Metric title="Flood Risk" value={status.flood.label} detail={`Risk score ${status.flood.score}/100`} />
+        <Metric title="Rainfall" value={`${city.rainfall} mm`} detail="Scenario rainfall input" />
+      </section>
+
+      <section style={{ ...css.card, marginBottom: 18 }}>
+        <h2>Scenario Control Center</h2>
+        <p style={css.muted}>Choose a scenario to change the simulated city state.</p>
+        <div style={css.grid}>
+          {scenarios.map(scenario => <div key={scenario.id} style={{ ...css.card, background: "#0a1424" }}>
+            <h3>{scenario.name}</h3>
+            <p style={{ ...css.muted, minHeight: 45, fontSize: 13 }}>{scenario.description}</p>
+            <button style={css.button} onClick={() => runScenario(scenario.id)}>Run simulation</button>
+          </div>)}
+        </div>
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+          <button style={css.secondary} onClick={setNewBaseline}>Set current state as baseline</button>
+          <button style={css.secondary} onClick={resetSimulation}>Reset to original state</button>
+        </div>
+      </section>
+
+      <section style={{ ...css.card, marginBottom: 18 }}>
+        <h2>Before vs After Analysis</h2>
+        <p style={css.muted}>Comparison against the saved baseline state.</p>
+        <div style={css.grid}>
+          <Delta label="Congestion" value={comparison.congestion} suffix="%" />
+          <Delta label="Speed" value={comparison.speed} suffix=" km/h" />
+          <Delta label="Rainfall" value={comparison.rainfall} suffix=" mm" />
+          <Delta label="Road availability" value={comparison.roadAvailability} suffix="%" />
+          <Delta label="City health" value={comparison.health} />
+        </div>
+        <div style={{ overflowX: "auto" }}>
+          <table style={{ width: "100%", borderCollapse: "collapse" }}>
+            <thead><tr>{["Metric", "Baseline", "Current", "Change"].map(x => <th key={x} style={css.cell}>{x}</th>)}</tr></thead>
+            <tbody>
+              {[
+                ["Congestion", baseline.congestion + "%", city.congestion + "%", comparison.congestion],
+                ["Average speed", baseline.averageSpeed + " km/h", city.averageSpeed + " km/h", comparison.speed],
+                ["Rainfall", baseline.rainfall + " mm", city.rainfall + " mm", comparison.rainfall],
+                ["Road availability", baseline.roadAvailability + "%", city.roadAvailability + "%", comparison.roadAvailability]
+              ].map(row => <tr key={row[0]}>{row.map((v, i) => <td key={i} style={css.cell}>{i === 3 && v > 0 ? "+" : ""}{v}</td>)}</tr>)}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section style={{ ...css.card, marginBottom: 18 }}>
+        <h2>Scenario Timeline</h2>
+        <p style={css.muted}>Restore any previous saved simulation state.</p>
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {[...history].reverse().map(item => <div key={item.id} style={{ background: "#0a1424", padding: 13, borderRadius: 10, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+            <div>
+              <strong>{item.name}</strong>
+              <div style={css.muted}>{item.time} · Congestion {item.city.congestion}% · Speed {item.city.averageSpeed} km/h</div>
+            </div>
+            <button style={css.secondary} onClick={() => restoreSnapshot(item)}>Restore state</button>
+          </div>)}
+        </div>
+      </section>
+
+      <section style={css.card}>
+        <h2>Simulation Parameters</h2>
+        <p style={css.muted}>Adjust selected city indicators manually to explore custom what-if conditions.</p>
+        <div style={css.grid}>
+          {[
+            ["congestion", "Traffic congestion", 0, 100],
+            ["averageSpeed", "Average speed", 0, 120],
+            ["rainfall", "Rainfall (mm)", 0, 300],
+            ["drainage", "Drainage capacity", 0, 100],
+            ["roadAvailability", "Road availability", 0, 100],
+            ["activeIncidents", "Active incidents", 0, 30]
+          ].map(([key, label, min, max]) => <label key={key} style={{ color: "#aab9cc", fontSize: 13 }}>
+            {label}
+            <input type="range" min={min} max={max} value={city[key]}
+              onChange={e => {
+                const next = { ...city, [key]: Number(e.target.value) };
+                setCity(next);
+                setSelected("custom");
+              }}
+              style={{ width: "100%", marginTop: 12 }} />
+            <strong>{city[key]}</strong>
+          </label>)}
+        </div>
+        <button style={css.button} onClick={() => {
+          saveHistory("Custom scenario", city);
+          setMessage("Custom scenario saved to timeline.");
+        }}>Save custom scenario</button>
+      </section>
+
+      <footer style={{ ...css.muted, padding: "25px 0", fontSize: 12 }}>
+        CitySmart Phase 7 · Standalone what-if simulation prototype. Scenario calculations use illustrative values and simple formulas. Not connected to the original 3D traffic engine, live sensors, real emergency services or validated flood models. Timeline is stored in memory and resets on refresh.
+      </footer>
+    </div>
+  </main>;
+}
+
+
+========== src\phase7\simulationEngine.js ==========
+export const baseCity = {
+  congestion: 42,
+  averageSpeed: 38,
+  activeIncidents: 2,
+  rainfall: 12,
+  drainage: 75,
+  roadAvailability: 100,
+  emergencyPriority: false
+};
+
+export const scenarios = [
+  {
+    id: "road-closure",
+    name: "Road Closure",
+    description: "Simulate a major road being unavailable.",
+    apply: city => ({
+      ...city,
+      congestion: Math.min(100, city.congestion + 28),
+      averageSpeed: Math.max(5, city.averageSpeed - 14),
+      roadAvailability: Math.max(0, city.roadAvailability - 18)
+    })
+  },
+  {
+    id: "emergency",
+    name: "Emergency Vehicle Priority",
+    description: "Simulate traffic signal priority for an emergency vehicle.",
+    apply: city => ({
+      ...city,
+      emergencyPriority: true,
+      congestion: Math.max(0, city.congestion - 12),
+      averageSpeed: Math.min(100, city.averageSpeed + 9)
+    })
+  },
+  {
+    id: "heavy-rain",
+    name: "Heavy Rainfall",
+    description: "Simulate intense rainfall and drainage pressure.",
+    apply: city => ({
+      ...city,
+      rainfall: Math.min(300, city.rainfall + 85),
+      congestion: Math.min(100, city.congestion + 12)
+    })
+  },
+  {
+    id: "traffic-surge",
+    name: "Traffic Surge",
+    description: "Simulate a sudden increase in vehicle demand.",
+    apply: city => ({
+      ...city,
+      congestion: Math.min(100, city.congestion + 25),
+      averageSpeed: Math.max(5, city.averageSpeed - 12)
+    })
+  }
+];
+
+export function calculateFloodRisk(city) {
+  const score = Math.max(0, Math.min(100,
+    Math.round(city.rainfall * 0.65 + (100 - city.drainage) * 0.55)
+  ));
+
+  return {
+    score,
+    label: score >= 70 ? "HIGH" : score >= 40 ? "MEDIUM" : "LOW"
+  };
+}
+
+export function calculateCityStatus(city) {
+  const flood = calculateFloodRisk(city);
+  const score = Math.max(0, Math.min(100, Math.round(
+    100 -
+    city.congestion * 0.35 -
+    (100 - city.roadAvailability) * 0.2 -
+    flood.score * 0.25 -
+    city.activeIncidents * 4
+  )));
+
+  return {
+    score,
+    label: score >= 75 ? "STABLE" : score >= 50 ? "CAUTION" : "CRITICAL",
+    flood
+  };
+}
+
+export function applyScenario(city, scenarioId) {
+  const scenario = scenarios.find(item => item.id === scenarioId);
+  return scenario ? scenario.apply(city) : city;
+}
+
+export function compareCities(before, after) {
+  return {
+    congestion: after.congestion - before.congestion,
+    speed: after.averageSpeed - before.averageSpeed,
+    rainfall: after.rainfall - before.rainfall,
+    roadAvailability: after.roadAvailability - before.roadAvailability,
+    health: calculateCityStatus(after).score - calculateCityStatus(before).score
+  };
+}
+
+
+========== src\App.jsx ==========
+import React, { useState } from "react";
+import { Canvas } from "@react-three/fiber";
+import * as THREE from "three";
+
+import Scene from "./scene/Scene";
+import HUD from "./hud/HUD";
+import { CAMERA_INITIAL_POSITION } from "./config/constants";
+
+import TrafficIntelligence from "./phase2/TrafficIntelligence";
+import EmergencyManagement from "./phase3/EmergencyManagement";
+import InfrastructureDashboard from "./phase4/InfrastructureDashboard";
+import EnvironmentDashboard from "./phase5/EnvironmentDashboard";
+import CityAssistantDashboard from "./phase6/CityAssistantDashboard";
+import DigitalTwinSimulation from "./phase7/DigitalTwinSimulation";
+
+import "./unified.css";
+
+const navigation = [
+  { id: "twin", icon: "â—ˆ", label: "3D Digital Twin", group: "CITY CORE" },
+  { id: "traffic", icon: "â‡„", label: "Traffic Intelligence", group: "CITY CORE" },
+  { id: "emergency", icon: "âœš", label: "Emergency Management", group: "OPERATIONS" },
+  { id: "infrastructure", icon: "â–¦", label: "Smart Infrastructure", group: "OPERATIONS" },
+  { id: "environment", icon: "â—‰", label: "Environment", group: "INTELLIGENCE" },
+  { id: "assistant", icon: "âœ§", label: "AI City Assistant", group: "INTELLIGENCE" },
+  { id: "simulation", icon: "âŒ˜", label: "Scenario Simulator", group: "INTELLIGENCE" }
+];
+
+const pageInfo = {
+  twin: ["CITY DIGITAL TWIN", "Live 3D city visualization"],
+  traffic: ["TRAFFIC INTELLIGENCE", "Traffic analytics and congestion insights"],
+  emergency: ["EMERGENCY OPERATIONS", "Incident and emergency response management"],
+  infrastructure: ["SMART INFRASTRUCTURE", "Parking and infrastructure management"],
+  environment: ["ENVIRONMENTAL INTELLIGENCE", "Environmental indicators and risk insights"],
+  assistant: ["AI CITY ASSISTANT", "Ask questions about city operations"],
+  simulation: ["SCENARIO SIMULATOR", "Explore simulated city scenarios"]
+};
+
+function DigitalTwinView() {
+  return (
+    <div className="app-container citysmart-twin-viewport">
+      <div className="canvas-container">
+        <Canvas
+          shadows={{ type: THREE.PCFSoftShadowMap }}
+          camera={{
+            fov: 45,
+            near: 1,
+            far: 2000,
+            position: CAMERA_INITIAL_POSITION
+          }}
+          gl={{
+            antialias: true,
+            toneMapping: THREE.ACESFilmicToneMapping,
+            toneMappingExposure: 1.0,
+            outputColorSpace: THREE.SRGBColorSpace,
+            powerPreference: "high-performance"
+          }}
+        >
+          <Scene />
+        </Canvas>
+      </div>
+      <HUD />
+    </div>
+  );
+}
+
+export default function App() {
+  const [activePage, setActivePage] = useState("twin");
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+
+  const current = pageInfo[activePage];
+
+  function renderPage() {
+    switch (activePage) {
+      case "twin":
+        return <DigitalTwinView />;
+      case "traffic":
+        return <TrafficIntelligence />;
+      case "emergency":
+        return <EmergencyManagement />;
+      case "infrastructure":
+        return <InfrastructureDashboard />;
+      case "environment":
+        return <EnvironmentDashboard />;
+      case "assistant":
+        return <CityAssistantDashboard />;
+      case "simulation":
+        return <DigitalTwinSimulation />;
+      default:
+        return <DigitalTwinView />;
+    }
+  }
+
+  const groups = [...new Set(navigation.map(item => item.group))];
+
+  return (
+    <div className={`citysmart-shell ${sidebarOpen ? "" : "sidebar-collapsed"}`}>
+      <aside className="citysmart-sidebar">
+        <div className="citysmart-brand">
+          <div className="citysmart-brand-icon">C</div>
+          {sidebarOpen && (
+            <div className="citysmart-brand-text">
+              <strong>CITYSMART</strong>
+              <span>URBAN INTELLIGENCE</span>
+            </div>
+          )}
+        </div>
+
+        <button
+          className="citysmart-collapse"
+          onClick={() => setSidebarOpen(!sidebarOpen)}
+          title="Toggle sidebar"
+        >
+          {sidebarOpen ? "â€¹" : "â€º"}
+        </button>
+
+        <div className="citysmart-nav">
+          {groups.map(group => (
+            <div className="citysmart-nav-group" key={group}>
+              {sidebarOpen && <div className="citysmart-nav-heading">{group}</div>}
+
+              {navigation
+                .filter(item => item.group === group)
+                .map(item => (
+                  <button
+                    key={item.id}
+                    className={`citysmart-nav-item ${activePage === item.id ? "active" : ""}`}
+                    onClick={() => setActivePage(item.id)}
+                    title={item.label}
+                  >
+                    <span className="citysmart-nav-icon">{item.icon}</span>
+                    {sidebarOpen && <span>{item.label}</span>}
+                    {activePage === item.id && <span className="citysmart-active-dot" />}
+                  </button>
+                ))}
+            </div>
+          ))}
+        </div>
+
+        <div className="citysmart-sidebar-bottom">
+          <div className="citysmart-status-dot" />
+          {sidebarOpen && (
+            <div>
+              <strong>PLATFORM ONLINE</strong>
+              <span>CitySmart workspace</span>
+            </div>
+          )}
+        </div>
+      </aside>
+
+      <main className="citysmart-main">
+        <header className="citysmart-topbar">
+          <div className="citysmart-topbar-left">
+            <div className="citysmart-eyebrow">{current[0]}</div>
+            <div className="citysmart-page-description">{current[1]}</div>
+          </div>
+
+          <div className="citysmart-topbar-right">
+            <span className="citysmart-location">âŒ– CONNAUGHT PLACE Â· NEW DELHI</span>
+            <span className="citysmart-online">
+              <i /> SYSTEM ONLINE
+            </span>
+          </div>
+        </header>
+
+        <section className={`citysmart-content ${activePage === "twin" ? "twin-content" : ""}`}>
+          {renderPage()}
+        </section>
+      </main>
+    </div>
+  );
+}
+
+========== src\unified.css ==========
+* {
+  box-sizing: border-box;
+}
+
+.citysmart-shell {
+  --cs-sidebar: 258px;
+  min-height: 100vh;
+  width: 100%;
+  background: #080d18;
+  color: #e7edf8;
+  font-family: Inter, "Segoe UI", sans-serif;
+}
+
+.citysmart-sidebar {
+  position: fixed;
+  inset: 0 auto 0 0;
+  width: var(--cs-sidebar);
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  background: #0b1220;
+  border-right: 1px solid #1e2a3d;
+  transition: width .2s ease;
+}
+
+.citysmart-brand {
+  height: 76px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 20px;
+  border-bottom: 1px solid #1e2a3d;
+}
+
+.citysmart-brand-icon {
+  width: 38px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  border-radius: 11px;
+  background: linear-gradient(135deg, #2563eb, #06b6d4);
+  color: white;
+  font-size: 22px;
+  font-weight: 900;
+}
+
+.citysmart-brand-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.citysmart-brand-text strong {
+  color: #f1f5f9;
+  font-size: 15px;
+  letter-spacing: 1.5px;
+}
+
+.citysmart-brand-text span {
+  color: #71829c;
+  font-size: 9px;
+  letter-spacing: 1.4px;
+}
+
+.citysmart-collapse {
+  position: absolute;
+  top: 89px;
+  right: -13px;
+  width: 26px;
+  height: 26px;
+  border: 1px solid #34445c;
+  border-radius: 50%;
+  background: #172337;
+  color: #dbeafe;
+  cursor: pointer;
+  z-index: 5;
+}
+
+.citysmart-nav {
+  flex: 1;
+  overflow-y: auto;
+  padding: 22px 12px;
+}
+
+.citysmart-nav-group {
+  margin-bottom: 25px;
+}
+
+.citysmart-nav-heading {
+  padding: 0 10px;
+  margin-bottom: 10px;
+  color: #65758e;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 1.4px;
+}
+
+.citysmart-nav-item {
+  position: relative;
+  width: 100%;
+  min-height: 43px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  margin: 3px 0;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: #9aabc2;
+  text-align: left;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: .15s ease;
+}
+
+.citysmart-nav-item:hover {
+  background: #142136;
+  color: #e5edf8;
+}
+
+.citysmart-nav-item.active {
+  border-color: #244a83;
+  background: linear-gradient(90deg, #15325a, #12243d);
+  color: #7dd3fc;
+}
+
+.citysmart-nav-icon {
+  width: 20px;
+  text-align: center;
+  font-size: 18px;
+}
+
+.citysmart-active-dot {
+  width: 6px;
+  height: 6px;
+  margin-left: auto;
+  border-radius: 50%;
+  background: #38bdf8;
+}
+
+.citysmart-sidebar-bottom {
+  min-height: 70px;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 15px 20px;
+  border-top: 1px solid #1e2a3d;
+}
+
+.citysmart-sidebar-bottom > div:last-child {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.citysmart-sidebar-bottom strong {
+  color: #a7f3d0;
+  font-size: 10px;
+  letter-spacing: .6px;
+}
+
+.citysmart-sidebar-bottom span {
+  color: #71829c;
+  font-size: 10px;
+}
+
+.citysmart-status-dot,
+.citysmart-online i {
+  width: 8px;
+  height: 8px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 10px #22c55570;
+}
+
+.citysmart-main {
+  min-height: 100vh;
+  margin-left: var(--cs-sidebar);
+  transition: margin-left .2s ease;
+}
+
+.citysmart-topbar {
+  position: relative;
+  z-index: 900;
+  min-height: 76px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 12px 26px;
+  background: #0b1220;
+  border-bottom: 1px solid #1e2a3d;
+}
+
+.citysmart-eyebrow {
+  color: #e5edf8;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 1.4px;
+}
+
+.citysmart-page-description {
+  margin-top: 5px;
+  color: #8191a9;
+  font-size: 11px;
+}
+
+.citysmart-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+}
+
+.citysmart-location {
+  color: #9aabc2;
+  font-size: 10px;
+  letter-spacing: .7px;
+}
+
+.citysmart-online {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #86efac;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: .6px;
+}
+
+.citysmart-online i {
+  display: inline-block;
+}
+
+.citysmart-content {
+  min-height: calc(100vh - 76px);
+  overflow: auto;
+  background: #080d18;
+}
+
+.citysmart-content.twin-content {
+  height: calc(100vh - 76px);
+  min-height: 500px;
+  overflow: hidden;
+}
+
+.citysmart-twin-viewport {
+  position: relative;
+  width: 100% !important;
+  height: 100% !important;
+  min-height: 500px;
+}
+
+.citysmart-twin-viewport .canvas-container {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.sidebar-collapsed {
+  --cs-sidebar: 76px;
+}
+
+.sidebar-collapsed .citysmart-brand {
+  justify-content: center;
+  padding: 0;
+}
+
+.sidebar-collapsed .citysmart-sidebar-bottom {
+  justify-content: center;
+  padding: 15px;
+}
+
+@media (max-width: 850px) {
+  .citysmart-shell {
+    --cs-sidebar: 76px;
+  }
+
+  .citysmart-brand {
+    justify-content: center;
+    padding: 0;
+  }
+
+  .citysmart-brand-text,
+  .citysmart-nav-heading,
+  .citysmart-nav-item > span:not(.citysmart-nav-icon),
+  .citysmart-sidebar-bottom > div:last-child {
+    display: none;
+  }
+
+  .citysmart-nav-item {
+    justify-content: center;
+    padding: 10px 5px;
+  }
+
+  .citysmart-sidebar-bottom {
+    justify-content: center;
+    padding: 15px;
+  }
+
+  .citysmart-topbar {
+    padding: 12px 15px;
+  }
+
+  .citysmart-location {
+    display: none;
+  }
+}
+
+@media (max-width: 520px) {
+  .citysmart-shell {
+    --cs-sidebar: 60px;
+  }
+
+  .citysmart-nav {
+    padding: 18px 5px;
+  }
+
+  .citysmart-nav-item {
+    min-height: 42px;
+  }
+
+  .citysmart-topbar-right {
+    gap: 0;
+  }
+
+  .citysmart-page-description {
+    max-width: 190px;
+  }
+}
+
+========== package.json ==========
+{
+  "name": "twincity-connaught-place",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "three": "^0.170.0",
+    "@react-three/fiber": "^8.17.10",
+    "@react-three/drei": "^9.117.3",
+    "@react-three/postprocessing": "^2.16.3",
+    "postprocessing": "^6.36.4",
+    "zustand": "^5.0.3"
+  },
+  "devDependencies": {
+    "vite": "^6.0.5",
+    "@vitejs/plugin-react": "^4.3.4"
+  }
+}
+
+
+========== .gitignore ==========
+node_modules
+dist
+.env
+*.local
+.DS_Store
+

@@ -32,7 +32,9 @@ export default function useTrafficData() {
       const fetchedAt = Date.now();
       const traffic = { ...DEMO_DATA };
       const weather = createDemoWeather(fetchedAt);
-      const snapshot = createRealtimeSnapshot({ traffic, weather, source: 'demo', fetchedAt });
+      const snapshot = createRealtimeSnapshot({
+        traffic, weather, source: 'demo', fetchedAt,
+      });
 
       applyRealtimeSnapshot(snapshot);
       setRealtimeStatus({
@@ -47,19 +49,13 @@ export default function useTrafficData() {
   );
 
   const fetchLive = useCallback(async () => {
-    const key = import.meta.env.VITE_TOMTOM_KEY;
-    if (!key) {
-      setDataMode('demo');
-      applyDemo('Missing TomTom key, using demo feed');
-      return;
-    }
-
     const fetchedAt = Date.now();
+
     setRealtimeStatus({
       traffic: 'loading',
       weather: 'loading',
       source: 'live',
-      message: 'Refreshing live feeds',
+      message: 'Refreshing secure backend feeds',
     });
 
     const [trafficResult, weatherResult] = await Promise.allSettled([
@@ -68,29 +64,39 @@ export default function useTrafficData() {
     ]);
 
     const traffic =
-      trafficResult.status === 'fulfilled' ? trafficResult.value : { ...DEMO_DATA };
+      trafficResult.status === 'fulfilled'
+        ? trafficResult.value
+        : { ...DEMO_DATA };
+
     const weather =
-      weatherResult.status === 'fulfilled' ? weatherResult.value : createDemoWeather(fetchedAt);
-    const source =
-      trafficResult.status === 'fulfilled' || weatherResult.status === 'fulfilled' ? 'live' : 'demo';
-    const snapshot = createRealtimeSnapshot({ traffic, weather, source, fetchedAt });
+      weatherResult.status === 'fulfilled'
+        ? weatherResult.value
+        : createDemoWeather(fetchedAt);
+
+    const trafficIsLive = trafficResult.status === 'fulfilled';
+    const weatherIsLive = weatherResult.status === 'fulfilled';
+    const source = trafficIsLive ? 'live' : 'demo';
+
+    const snapshot = createRealtimeSnapshot({
+      traffic, weather, source, fetchedAt,
+    });
 
     applyRealtimeSnapshot(snapshot);
     setRealtimeStatus({
-      traffic: trafficResult.status === 'fulfilled' ? 'live' : 'demo',
-      weather: weatherResult.status === 'fulfilled' ? 'live' : 'demo',
+      traffic: trafficIsLive ? 'live' : 'demo',
+      weather: weatherIsLive ? 'live' : 'demo',
       source,
-      message: source === 'live' ? 'Live feeds connected' : 'Live feeds unavailable, using demo',
+      message: trafficIsLive
+        ? 'TomTom traffic connected through secure backend'
+        : 'TomTom unavailable; showing demo traffic',
     });
-    addHistoryPoint(addSpeedHistoryEntry, traffic);
-  }, [addSpeedHistoryEntry, applyDemo, applyRealtimeSnapshot, setDataMode, setRealtimeStatus]);
 
-  useEffect(() => {
-    const key = import.meta.env.VITE_TOMTOM_KEY;
-    if (!key) {
-      setDataMode('demo');
-    }
-  }, [setDataMode]);
+    addHistoryPoint(addSpeedHistoryEntry, traffic);
+  }, [
+    addSpeedHistoryEntry,
+    applyRealtimeSnapshot,
+    setRealtimeStatus,
+  ]);
 
   useEffect(() => {
     if (intervalRef.current) {
@@ -105,14 +111,17 @@ export default function useTrafficData() {
 
     if (dataMode === 'demo') {
       applyDemo();
-      intervalRef.current = setInterval(() => applyDemo(), FETCH_INTERVAL_MS);
-      return () => {
-        if (intervalRef.current) clearInterval(intervalRef.current);
-      };
+      intervalRef.current = setInterval(
+        () => applyDemo(),
+        FETCH_INTERVAL_MS
+      );
+    } else {
+      fetchLive();
+      intervalRef.current = setInterval(
+        fetchLive,
+        FETCH_INTERVAL_MS
+      );
     }
-
-    fetchLive();
-    intervalRef.current = setInterval(fetchLive, FETCH_INTERVAL_MS);
 
     return () => {
       if (intervalRef.current) {
@@ -120,5 +129,11 @@ export default function useTrafficData() {
         intervalRef.current = null;
       }
     };
-  }, [applyDemo, applyReplaySnapshot, dataMode, fetchLive, replayIndex]);
+  }, [
+    applyDemo,
+    applyReplaySnapshot,
+    dataMode,
+    fetchLive,
+    replayIndex,
+  ]);
 }

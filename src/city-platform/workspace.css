@@ -1,0 +1,42 @@
+﻿.city-workspace-launch {
+  position: fixed; right: 20px; bottom: 20px; z-index: 99990;
+  padding: 12px 18px; border-radius: 10px;
+  background: #0b293a; color: #dff8ff; border: 1px solid #267d99;
+  cursor: pointer;
+}
+.city-workspace {
+  position: fixed; right: 20px; bottom: 75px; z-index: 99990;
+  width: min(390px, calc(100vw - 30px)); max-height: 75vh;
+  overflow-y: auto; padding: 18px; border-radius: 15px;
+  background: #081522; color: #e8f5ff; border: 1px solid #29495f;
+  box-shadow: 0 18px 60px #0009;
+}
+.city-workspace header, .city-workspace footer {
+  display: flex; justify-content: space-between; align-items: center; gap: 10px;
+}
+.city-workspace button, .city-auth button {
+  border: 1px solid #35617a; background: #12364a; color: white;
+  border-radius: 8px; padding: 9px 12px; cursor: pointer;
+}
+.city-stat {
+  padding: 12px; margin: 10px 0; border-radius: 9px;
+  background: #102739; border: 1px solid #24445a;
+}
+.city-stat span, .city-stat b, .city-stat small { display: block; }
+.city-stat b { font-size: 20px; margin: 6px 0; }
+.city-stat small { color: #9bb4c5; }
+.city-auth {
+  min-height: 100vh; display: grid; place-items: center;
+  background: #071522; color: #eaf6ff;
+}
+.city-auth form {
+  width: min(400px, 90vw); display: grid; gap: 13px;
+  padding: 28px; background: #102739; border: 1px solid #29495f;
+  border-radius: 15px;
+}
+.city-auth input {
+  padding: 12px; border-radius: 8px;
+  background: #071522; border: 1px solid #31546b; color: white;
+}
+.city-auth .city-link { background: transparent; }
+.city-error { color: #ff9b9b; }

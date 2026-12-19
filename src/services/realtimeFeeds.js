@@ -1,9 +1,6 @@
 import DEMO_DATA from '../config/demoData';
 import {
   FETCH_INTERVAL_MS,
-  JUNCTION_LAT,
-  JUNCTION_LNG,
-  TOMTOM_ZOOM,
 } from '../config/constants';
 
 export const DEFAULT_WEATHER = {
@@ -27,6 +24,17 @@ export const DEFAULT_ADAPTIVE_PLAN = {
   confidence: 0.74,
 };
 
+const API_BASE_URL = (
+  import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000'
+).replace(/\/$/, '');
+
+const WEATHER_LAT = 28.6315;
+const WEATHER_LNG = 77.2167;
+
+const WEATHER_URL =
+  `https://api.open-meteo.com/v1/forecast?latitude=${WEATHER_LAT}&longitude=${WEATHER_LNG}` +
+  '&current=temperature_2m,relative_humidity_2m,precipitation,rain,weather_code,wind_speed_10m&timezone=auto';
+
 const WEATHER_LABELS = [
   { codes: [0], label: 'Clear' },
   { codes: [1, 2, 3], label: 'Cloudy' },
@@ -35,13 +43,6 @@ const WEATHER_LABELS = [
   { codes: [61, 63, 65, 66, 67, 80, 81, 82], label: 'Rain' },
   { codes: [95, 96, 99], label: 'Storm' },
 ];
-
-export const TOMTOM_URL = (key) =>
-  `https://api.tomtom.com/traffic/services/4/flowSegmentData/absolute/${TOMTOM_ZOOM}/json?key=${key}&point=${JUNCTION_LAT},${JUNCTION_LNG}`;
-
-export const WEATHER_URL =
-  `https://api.open-meteo.com/v1/forecast?latitude=${JUNCTION_LAT}&longitude=${JUNCTION_LNG}` +
-  '&current=temperature_2m,relative_humidity_2m,precipitation,rain,weather_code,wind_speed_10m&timezone=auto';
 
 export function getWeatherLabel(code) {
   const found = WEATHER_LABELS.find((item) => item.codes.includes(code));
@@ -61,18 +62,13 @@ export function normalizeTraffic(flow) {
 }
 
 export async function fetchLiveTraffic() {
-  const key = import.meta.env.VITE_TOMTOM_KEY;
-  if (!key) {
-    throw new Error('Missing TomTom API key');
-  }
-
-  const res = await fetch(TOMTOM_URL(key));
+  const res = await fetch(`${API_BASE_URL}/api/traffic/flow`);
   if (!res.ok) {
-    throw new Error(`TomTom ${res.status}`);
+    throw new Error(`CitySmart traffic API ${res.status}`);
   }
 
   const data = await res.json();
-  return normalizeTraffic(data?.flowSegmentData);
+  return normalizeTraffic(data);
 }
 
 export async function fetchLiveWeather() {
@@ -101,6 +97,7 @@ export async function fetchLiveWeather() {
 export function createDemoWeather(time = Date.now()) {
   const hour = new Date(time).getHours();
   const eveningHumidity = hour >= 17 || hour <= 6 ? 8 : 0;
+
   return {
     ...DEFAULT_WEATHER,
     temperatureC: 29 + ((hour + 3) % 7),
@@ -117,7 +114,10 @@ export function createDemoWeather(time = Date.now()) {
 export function createDerivedIncidents(traffic, weather, time = Date.now()) {
   const incidents = [];
   const congestion = getCongestionRatio(traffic);
-  const delay = Math.max(0, (traffic.currentTravelTime ?? 0) - (traffic.freeFlowTravelTime ?? 0));
+  const delay = Math.max(
+    0,
+    (traffic.currentTravelTime ?? 0) - (traffic.freeFlowTravelTime ?? 0)
+  );
 
   if (traffic.roadClosure) {
     incidents.push({
@@ -161,7 +161,8 @@ export function createDerivedIncidents(traffic, weather, time = Date.now()) {
 export function createAdaptivePlan(traffic, weather, incidents) {
   const congestion = getCongestionRatio(traffic);
   const hasHighIncident = incidents.some((incident) => incident.severity === 'high');
-  const rainPenalty = (weather.precipitationMm ?? 0) > 0.2 || (weather.rainMm ?? 0) > 0.2 ? 1 : 0;
+  const rainPenalty =
+    (weather.precipitationMm ?? 0) > 0.2 || (weather.rainMm ?? 0) > 0.2 ? 1 : 0;
 
   if (traffic.roadClosure || hasHighIncident) {
     return {

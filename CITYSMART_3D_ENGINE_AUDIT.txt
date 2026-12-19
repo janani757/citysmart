@@ -1,0 +1,4538 @@
+
+========== AdaptiveOpsOverlay.jsx ==========
+import React, { useMemo, useRef } from 'react';
+import { Html } from '@react-three/drei';
+import { useFrame } from '@react-three/fiber';
+import * as THREE from 'three';
+import {
+  INNER_CIRCLE_RADIUS,
+  MIDDLE_CIRCLE_RADIUS,
+  NUM_RADIAL_ROADS,
+  RADIAL_ROAD_WIDTH,
+} from '../config/constants';
+import useStore from '../store/useStore';
+import { signalStates } from './TrafficSignals';
+
+const SIGNAL_OFFSET = 12;
+const QUEUE_Y = 0.11;
+const HALO_Y = 0.16;
+const LABEL_Y = 18;
+
+const PRIORITY_COLOR = {
+  normal: '#22c55e',
+  elevated: '#ffaa00',
+  critical: '#ff5050',
+};
+
+function signalPositions() {
+  const positions = [];
+  const radii = [INNER_CIRCLE_RADIUS, MIDDLE_CIRCLE_RADIUS];
+
+  for (let radial = 0; radial < NUM_RADIAL_ROADS; radial++) {
+    const angle = (radial * Math.PI * 2) / NUM_RADIAL_ROADS;
+    for (const radius of radii) {
+      positions.push({
+        angle,
+        group: positions.length,
+        x: Math.cos(angle) * (radius + SIGNAL_OFFSET),
+        z: Math.sin(angle) * (radius + SIGNAL_OFFSET),
+      });
+    }
+  }
+
+  return positions;
+}
+
+function colorForSignal(state) {
+  if (state === 'green') return '#22c55e';
+  if (state === 'yellow') return '#ffaa00';
+  return '#ff5050';
+}
+
+function SignalHalo({ position, groupIdx, priority }) {
+  const meshRef = useRef();
+  const materialRef = useRef();
+
+  useFrame((state) => {
+    const signal = signalStates[groupIdx];
+    if (!meshRef.current || !materialRef.current || !signal) return;
+
+    const pulse = Math.sin(state.clock.elapsedTime * 3 + groupIdx * 0.3) * 0.5 + 0.5;
+    const isRecommended =
+      priority !== 'normal' && signal.state === 'green' && groupIdx % 2 === 0;
+    const opacity = isRecommended ? 0.38 + pulse * 0.22 : 0.08;
+
+    materialRef.current.opacity = opacity;
+    materialRef.current.color.set(colorForSignal(signal.state));
+    meshRef.current.scale.setScalar(isRecommended ? 1.15 + pulse * 0.08 : 1);
+  });
+
+  return (
+    <mesh
+      ref={meshRef}
+      position={[position.x, HALO_Y, position.z]}
+      rotation={[-Math.PI / 2, 0, 0]}
+      renderOrder={4}
+    >
+      <ringGeometry args={[5.5, 7.5, 48]} />
+      <meshBasicMaterial
+        ref={materialRef}
+        color="#22c55e"
+        transparent
+        opacity={0.1}
+        depthWrite={false}
+        blending={THREE.AdditiveBlending}
+        side={THREE.DoubleSide}
+      />
+    </mesh>
+  );
+}
+
+function QueueRibbon({ angle, radius, index, congestionFactor, priority }) {
+  const meshRef = useRef();
+  const materialRef = useRef();
+  const severity = Math.max(0, Math.min(1, 1 - congestionFactor));
+  const length = 28 + severity * 62 + (priority === 'critical' ? 22 : 0);
+  const width = RADIAL_ROAD_WIDTH * 0.26;
+  const offset = 36 + index * 8;
+  const x = Math.cos(angle) * (radius + offset);
+  const z = Math.sin(angle) * (radius + offset);
+  const color = PRIORITY_COLOR[priority] ?? PRIORITY_COLOR.normal;
+
+  useFrame((state) => {
+    if (!meshRef.current || !materialRef.current) return;
+    const pulse = Math.sin(state.clock.elapsedTime * 2.5 + index) * 0.5 + 0.5;
+    materialRef.current.opacity = severity > 0.2 ? 0.18 + severity * 0.35 + pulse * 0.06 : 0.08;
+    meshRef.current.scale.y = 1 + pulse * 0.05;
+  });
+
+  return (
+    <mesh
+      ref={meshRef}
+      position={[x, QUEUE_Y, z]}
+      rotation={[-Math.PI / 2, 0, -angle + Math.PI / 2]}
+      renderOrder={3}
+    >
+      <planeGeometry args={[width, length]} />
+      <meshBasicMaterial
+        ref={materialRef}
+        color={color}
+        transparent
+        opacity={0.12}
+        depthWrite={false}
+        blending={THREE.AdditiveBlending}
+        side={THREE.DoubleSide}
+      />
+    </mesh>
+  );
+}
+
+function AdaptiveLabel({ priority, adaptivePlan, incidents }) {
+  const color = PRIORITY_COLOR[priority] ?? PRIORITY_COLOR.normal;
+  const title = priority === 'normal' ? 'Signal Plan Stable' : 'Adaptive Signal Plan';
+  const delta = adaptivePlan.suggestedGreenDeltaSec;
+
+  return (
+    <Html position={[0, LABEL_Y, -MIDDLE_CIRCLE_RADIUS - 30]} center zIndexRange={[90, 0]}>
+      <div
+        style={{
+          minWidth: '220px',
+          padding: '9px 11px',
+          border: `1px solid ${color}`,
+          borderRadius: '8px',
+          background: 'rgba(8, 10, 18, 0.72)',
+          boxShadow: `0 0 18px ${color}55`,
+          color: '#f8fafc',
+          fontFamily: 'Inter, sans-serif',
+          pointerEvents: 'none',
+        }}
+      >
+        <div
+          style={{
+            color,
+            fontSize: '10px',
+            fontWeight: 700,
+            letterSpacing: '1px',
+            textTransform: 'uppercase',
+          }}
+        >
+          {title}
+        </div>
+        <div style={{ marginTop: '4px', fontSize: '11px', lineHeight: 1.35 }}>
+          Green {delta > 0 ? '+' : ''}{delta}s | Incidents {incidents.length} | Confidence{' '}
+          {Math.round((adaptivePlan.confidence ?? 0) * 100)}%
+        </div>
+      </div>
+    </Html>
+  );
+}
+
+export default function AdaptiveOpsOverlay() {
+  const hologramMode = useStore((s) => s.hologramMode);
+  const adaptivePlan = useStore((s) => s.adaptivePlan);
+  const incidents = useStore((s) => s.incidents);
+  const congestionFactor = useStore((s) => s.getCongestionFactor());
+  const positions = useMemo(signalPositions, []);
+  const priority = adaptivePlan.priority ?? 'normal';
+  const showQueue = priority !== 'normal' || incidents.length > 0 || congestionFactor < 0.72;
+  const queueAngles = useMemo(
+    () => Array.from({ length: NUM_RADIAL_ROADS }, (_, i) => (i * Math.PI * 2) / NUM_RADIAL_ROADS),
+    []
+  );
+
+  if (hologramMode) return null;
+
+  return (
+    <group name="adaptive-ops-overlay">
+      {positions.map((position) => (
+        <SignalHalo
+          key={`signal-halo-${position.group}`}
+          position={position}
+          groupIdx={position.group}
+          priority={priority}
+        />
+      ))}
+
+      {showQueue &&
+        queueAngles.map((angle, index) => (
+          <QueueRibbon
+            key={`queue-ribbon-${index}`}
+            angle={angle}
+            radius={INNER_CIRCLE_RADIUS}
+            index={index}
+            congestionFactor={congestionFactor}
+            priority={priority}
+          />
+        ))}
+
+      <AdaptiveLabel priority={priority} adaptivePlan={adaptivePlan} incidents={incidents} />
+    </group>
+  );
+}
+
+
+========== Buildings.jsx ==========
+/* ═══════════════════════════════════════════════════════════════
+   Buildings.jsx — CP colonnaded blocks + context skyline
+   ═══════════════════════════════════════════════════════════════ */
+
+import React, { useMemo, useRef, useEffect } from 'react';
+import * as THREE from 'three';
+import useStore from '../store/useStore';
+import {
+  BUILDING_HEIGHT,
+  COLONNADE_HEIGHT,
+  COLUMN_RADIUS,
+  COLUMN_SPACING,
+  NUM_RADIAL_ROADS,
+} from '../config/constants';
+
+const IVORY = '#f5f0e8';
+const PARAPET_COLOR = '#e8e0d0';
+const RADIAL_GAP_DEG = 14;
+
+function generateRadialBlocks(innerR, outerR) {
+  const blockSpan = (Math.PI * 2) / NUM_RADIAL_ROADS;
+  const gap = THREE.MathUtils.degToRad(RADIAL_GAP_DEG);
+
+  return Array.from({ length: NUM_RADIAL_ROADS }, (_, i) => ({
+    innerR,
+    outerR,
+    startAngle: i * blockSpan + gap / 2,
+    arcAngle: blockSpan - gap,
+  }));
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   Arc-shaped building block via ExtrudeGeometry
+   ═══════════════════════════════════════════════════════════════ */
+function ArcBlock({ innerR, outerR, startAngle, arcAngle, height, colonnadeH = COLONNADE_HEIGHT, hologramMode }) {
+  const geometry = useMemo(() => {
+    const shape = new THREE.Shape();
+    const segs = 48;
+
+    // Outer arc (CW)
+    for (let i = 0; i <= segs; i++) {
+      const a = startAngle + (i / segs) * arcAngle;
+      const x = Math.cos(a) * outerR;
+      const y = Math.sin(a) * outerR;
+      if (i === 0) shape.moveTo(x, y);
+      else shape.lineTo(x, y);
+    }
+    // Inner arc (CCW — back)
+    for (let i = segs; i >= 0; i--) {
+      const a = startAngle + (i / segs) * arcAngle;
+      shape.lineTo(Math.cos(a) * innerR, Math.sin(a) * innerR);
+    }
+    shape.closePath();
+
+    const extrudeSettings = { depth: height, bevelEnabled: false };
+    const geo = new THREE.ExtrudeGeometry(shape, extrudeSettings);
+    // Rotate so extrude goes along Y
+    geo.rotateX(-Math.PI / 2);
+    return geo;
+  }, [innerR, outerR, startAngle, arcAngle, height]);
+
+  return (
+    <mesh geometry={geometry} castShadow receiveShadow>
+      {hologramMode ? (
+        <meshBasicMaterial color="#00e5ff" wireframe transparent opacity={0.3} />
+      ) : (
+        <meshStandardMaterial color={IVORY} roughness={0.7} metalness={0.05} />
+      )}
+    </mesh>
+  );
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   Parapet — thin strip on top of the block
+   ═══════════════════════════════════════════════════════════════ */
+function Parapet({ innerR, outerR, startAngle, arcAngle, height, hologramMode }) {
+  const geometry = useMemo(() => {
+    const shape = new THREE.Shape();
+    const segs = 48;
+
+    for (let i = 0; i <= segs; i++) {
+      const a = startAngle + (i / segs) * arcAngle;
+      const x = Math.cos(a) * (outerR + 0.1);
+      const y = Math.sin(a) * (outerR + 0.1);
+      if (i === 0) shape.moveTo(x, y);
+      else shape.lineTo(x, y);
+    }
+    for (let i = segs; i >= 0; i--) {
+      const a = startAngle + (i / segs) * arcAngle;
+      shape.lineTo(Math.cos(a) * (innerR - 0.1), Math.sin(a) * (innerR - 0.1));
+    }
+    shape.closePath();
+
+    const geo = new THREE.ExtrudeGeometry(shape, { depth: 1.2, bevelEnabled: false });
+    geo.rotateX(-Math.PI / 2);
+    geo.translate(0, height, 0);
+    return geo;
+  }, [innerR, outerR, startAngle, arcAngle, height]);
+
+  return (
+    <mesh geometry={geometry} castShadow>
+      {hologramMode ? (
+        <meshBasicMaterial color="#00e5ff" wireframe transparent opacity={0.4} />
+      ) : (
+        <meshStandardMaterial color={PARAPET_COLOR} roughness={0.75} metalness={0.02} />
+      )}
+    </mesh>
+  );
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   Colonnade — instanced columns along the inner curved face
+   ═══════════════════════════════════════════════════════════════ */
+function Colonnade({ radius, startAngle, arcAngle, colHeight = COLONNADE_HEIGHT, hologramMode }) {
+  const ref = useRef();
+  const arcLen = radius * arcAngle;
+  const count = Math.max(2, Math.floor(arcLen / COLUMN_SPACING));
+
+  const colGeo = useMemo(
+    () => new THREE.CylinderGeometry(COLUMN_RADIUS, COLUMN_RADIUS, colHeight, 12),
+    [colHeight]
+  );
+
+  useEffect(() => {
+    const mesh = ref.current;
+    if (!mesh) return;
+    const dummy = new THREE.Object3D();
+    for (let i = 0; i < count; i++) {
+      const a = startAngle + (i / (count - 1)) * arcAngle;
+      dummy.position.set(
+        Math.cos(a) * radius,
+        colHeight / 2,
+        Math.sin(a) * radius
+      );
+      dummy.rotation.set(0, 0, 0);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(i, dummy.matrix);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+  }, [count, startAngle, arcAngle, radius, colHeight]);
+
+  return (
+    <instancedMesh ref={ref} args={[colGeo, null, count]} castShadow receiveShadow>
+      {hologramMode ? (
+        <meshBasicMaterial color="#00e5ff" wireframe transparent opacity={0.5} />
+      ) : (
+        <meshStandardMaterial color={IVORY} roughness={0.55} metalness={0.05} />
+      )}
+    </instancedMesh>
+  );
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   Arch openings between columns (decorative archivolts)
+   ═══════════════════════════════════════════════════════════════ */
+function ArchBand({ radius, startAngle, arcAngle, colHeight = COLONNADE_HEIGHT, hologramMode }) {
+  const geometry = useMemo(() => {
+    const shape = new THREE.Shape();
+    const segs = 48;
+    const outerR = radius + 0.15;
+    const innerR = radius - 0.15;
+
+    for (let i = 0; i <= segs; i++) {
+      const a = startAngle + (i / segs) * arcAngle;
+      if (i === 0) shape.moveTo(Math.cos(a) * outerR, Math.sin(a) * outerR);
+      else shape.lineTo(Math.cos(a) * outerR, Math.sin(a) * outerR);
+    }
+    for (let i = segs; i >= 0; i--) {
+      const a = startAngle + (i / segs) * arcAngle;
+      shape.lineTo(Math.cos(a) * innerR, Math.sin(a) * innerR);
+    }
+    shape.closePath();
+
+    const geo = new THREE.ExtrudeGeometry(shape, { depth: 0.3, bevelEnabled: false });
+    geo.rotateX(-Math.PI / 2);
+    geo.translate(0, colHeight, 0);
+    return geo;
+  }, [radius, startAngle, arcAngle, colHeight]);
+
+  return (
+    <mesh geometry={geometry}>
+      {hologramMode ? (
+        <meshBasicMaterial color="#00e5ff" wireframe transparent opacity={0.4} />
+      ) : (
+        <meshStandardMaterial color={PARAPET_COLOR} roughness={0.65} metalness={0.03} />
+      )}
+    </mesh>
+  );
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   Inner-circle building blocks (6 blocks)
+   ═══════════════════════════════════════════════════════════════ */
+function InnerCircleBlocks({ hologramMode }) {
+  const blocks = useMemo(() => {
+    const innerR = 205;
+    const outerR = 250;
+    return generateRadialBlocks(innerR, outerR);
+  }, []);
+
+  return (
+    <group name="inner-circle-blocks">
+      {blocks.map((b, i) => (
+        <group key={`inner-${i}`}>
+          <ArcBlock
+            innerR={b.innerR}
+            outerR={b.outerR}
+            startAngle={b.startAngle}
+            arcAngle={b.arcAngle}
+            height={BUILDING_HEIGHT}
+            hologramMode={hologramMode}
+          />
+          <Parapet
+            innerR={b.innerR}
+            outerR={b.outerR}
+            startAngle={b.startAngle}
+            arcAngle={b.arcAngle}
+            height={BUILDING_HEIGHT}
+            hologramMode={hologramMode}
+          />
+          <Colonnade
+            radius={b.innerR}
+            startAngle={b.startAngle}
+            arcAngle={b.arcAngle}
+            colHeight={COLONNADE_HEIGHT}
+            hologramMode={hologramMode}
+          />
+          <ArchBand
+            radius={b.innerR}
+            startAngle={b.startAngle}
+            arcAngle={b.arcAngle}
+            colHeight={COLONNADE_HEIGHT}
+            hologramMode={hologramMode}
+          />
+        </group>
+      ))}
+    </group>
+  );
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   Outer-circle building blocks (8 blocks)
+   ═══════════════════════════════════════════════════════════════ */
+function OuterCircleBlocks({ hologramMode }) {
+  const blocks = useMemo(() => {
+    const innerR = 295;
+    const outerR = 354;
+    return generateRadialBlocks(innerR, outerR);
+  }, []);
+
+  return (
+    <group name="outer-circle-blocks">
+      {blocks.map((b, i) => (
+        <group key={`outer-${i}`}>
+          <ArcBlock
+            innerR={b.innerR}
+            outerR={b.outerR}
+            startAngle={b.startAngle}
+            arcAngle={b.arcAngle}
+            height={BUILDING_HEIGHT}
+            hologramMode={hologramMode}
+          />
+          <Parapet
+            innerR={b.innerR}
+            outerR={b.outerR}
+            startAngle={b.startAngle}
+            arcAngle={b.arcAngle}
+            height={BUILDING_HEIGHT}
+            hologramMode={hologramMode}
+          />
+          <Colonnade
+            radius={b.innerR}
+            startAngle={b.startAngle}
+            arcAngle={b.arcAngle}
+            colHeight={6}
+            hologramMode={hologramMode}
+          />
+          <ArchBand
+            radius={b.innerR}
+            startAngle={b.startAngle}
+            arcAngle={b.arcAngle}
+            colHeight={6}
+            hologramMode={hologramMode}
+          />
+        </group>
+      ))}
+    </group>
+  );
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   Context buildings — random towers beyond r=420m
+   ═══════════════════════════════════════════════════════════════ */
+const CONTEXT_COLORS = [
+  '#667788', '#778899', '#6a7a8a', '#7a8899', '#5a6a7a',
+  '#8a8a8a', '#6b7b8b', '#7b8b9b', '#5c6c7c', '#8b8b9b',
+];
+
+function ContextBuildings({ hologramMode }) {
+  const timeOfDay = useStore((s) => s.timeOfDay);
+
+  const buildings = useMemo(() => {
+    const seed = 42;
+    const rng = (function mulberry32(a) {
+      return function () {
+        let t = (a += 0x6d2b79f5);
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    })(seed);
+
+    const items = [];
+    for (let i = 0; i < 35; i++) {
+      const angle = rng() * Math.PI * 2;
+      const dist = 420 + rng() * 250;
+      const width = 15 + rng() * 35;
+      const depth = 15 + rng() * 30;
+      const height = 15 + rng() * 45;
+      const colorIdx = Math.floor(rng() * CONTEXT_COLORS.length);
+      const hasWindowGlow = rng() > 0.4;
+
+      items.push({
+        position: [Math.cos(angle) * dist, height / 2, Math.sin(angle) * dist],
+        size: [width, height, depth],
+        color: CONTEXT_COLORS[colorIdx],
+        rotation: angle + rng() * 0.4,
+        hasWindowGlow,
+      });
+    }
+    return items;
+  }, []);
+
+  // Calculate intensity based on timeOfDay smoothly
+  // Peak glow at night (e.g. 0-5 and 19-24), 0 during day (7-17)
+  let intensity = 0;
+  if (timeOfDay <= 6) {
+    intensity = 0.15;
+  } else if (timeOfDay > 6 && timeOfDay < 7) {
+    intensity = 0.15 * (1 - (timeOfDay - 6));
+  } else if (timeOfDay >= 18 && timeOfDay < 19) {
+    intensity = 0.15 * (timeOfDay - 18);
+  } else if (timeOfDay >= 19) {
+    intensity = 0.15;
+  }
+
+  return (
+    <group name="context-buildings">
+      {buildings.map((b, i) => (
+        <mesh
+          key={i}
+          position={b.position}
+          rotation={[0, b.rotation, 0]}
+          castShadow
+          receiveShadow
+        >
+          <boxGeometry args={b.size} />
+          {hologramMode ? (
+            <meshBasicMaterial color="#00e5ff" wireframe transparent opacity={0.2} />
+          ) : (
+            <meshStandardMaterial
+              color={b.color}
+              roughness={0.8}
+              metalness={0.15}
+              emissive={b.hasWindowGlow ? '#ffcc66' : '#000000'}
+              emissiveIntensity={b.hasWindowGlow ? intensity : 0}
+            />
+          )}
+        </mesh>
+      ))}
+    </group>
+  );
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   Main Buildings export
+   ═══════════════════════════════════════════════════════════════ */
+export default function Buildings() {
+  const hologramMode = useStore((s) => s.hologramMode);
+
+  return (
+    <group name="buildings">
+      <InnerCircleBlocks hologramMode={hologramMode} />
+      <OuterCircleBlocks hologramMode={hologramMode} />
+      <ContextBuildings hologramMode={hologramMode} />
+    </group>
+  );
+}
+
+
+========== CameraRig.jsx ==========
+/* ═══════════════════════════════════════════════════════════════
+   CameraRig — OrbitControls + cinematic auto-orbit
+   ═══════════════════════════════════════════════════════════════ */
+
+import React, { useRef, useEffect } from 'react';
+import { useFrame, useThree } from '@react-three/fiber';
+import { OrbitControls } from '@react-three/drei';
+import * as THREE from 'three';
+import useStore from '../store/useStore';
+import {
+  CAMERA_INITIAL_POSITION,
+  CAMERA_LOOK_AT,
+  CINEMATIC_ORBIT_SPEED,
+  CAMERA_MIN_POLAR,
+  CAMERA_MAX_POLAR,
+  CAMERA_MIN_DISTANCE,
+  CAMERA_MAX_DISTANCE,
+} from '../config/constants';
+
+const DEG2RAD = Math.PI / 180;
+
+// Drone path definition
+const droneCurve = new THREE.CatmullRomCurve3([
+  new THREE.Vector3(0, 80, 450),
+  new THREE.Vector3(150, 40, 200),
+  new THREE.Vector3(220, 25, 0),
+  new THREE.Vector3(100, 15, -150),
+  new THREE.Vector3(0, 12, -220),
+  new THREE.Vector3(-150, 25, -100),
+  new THREE.Vector3(-250, 40, 150),
+  new THREE.Vector3(0, 80, 450)
+], true); // true = closed loop
+
+export default function CameraRig() {
+  const controlsRef = useRef();
+  const cinematicMode = useStore((s) => s.cinematicMode);
+  const droneMode = useStore((s) => s.droneMode);
+  const { camera } = useThree();
+
+  // Set initial camera position on mount
+  useEffect(() => {
+    camera.position.set(
+      CAMERA_INITIAL_POSITION[0],
+      CAMERA_INITIAL_POSITION[1],
+      CAMERA_INITIAL_POSITION[2]
+    );
+    camera.lookAt(CAMERA_LOOK_AT[0], CAMERA_LOOK_AT[1], CAMERA_LOOK_AT[2]);
+  }, [camera]);
+
+  // Cinematic orbit: slowly rotate the azimuthal angle
+  useFrame((r3fState, delta) => {
+    if (!controlsRef.current) return;
+    const controls = controlsRef.current;
+    const storeState = useStore.getState();
+
+    if (storeState.followingVehicle) {
+      const pos = storeState.trackedPos;
+      const tan = storeState.trackedTan;
+      
+      // Target is slightly ahead of the vehicle
+      const targetX = pos.x + tan.x * 5;
+      const targetY = pos.y;
+      const targetZ = pos.z + tan.z * 5;
+      
+      // Camera is behind and above the vehicle
+      const camX = pos.x - tan.x * 15;
+      const camY = pos.y + 8;
+      const camZ = pos.z - tan.z * 15;
+      
+      // Lerp for smooth following
+      controls.target.lerp(new THREE.Vector3(targetX, targetY, targetZ), 0.1);
+      camera.position.lerp(new THREE.Vector3(camX, camY, camZ), 0.1);
+      controls.update();
+      return;
+    }
+
+    if (droneMode) {
+      // Drone tour logic
+      const t = (r3fState.clock.elapsedTime * 0.02) % 1; // Drone speed
+      const pos = droneCurve.getPointAt(t);
+      const lookAtPos = droneCurve.getPointAt((t + 0.01) % 1); // look slightly ahead
+
+      camera.position.lerp(pos, 0.05);
+      controls.target.lerp(lookAtPos, 0.05);
+      controls.update();
+      return;
+    }
+
+    if (cinematicMode) {
+      const dt = Math.min(delta, 0.05);
+      const angleIncrement = CINEMATIC_ORBIT_SPEED * DEG2RAD * dt;
+
+      // Get current spherical position relative to target
+      const offset = new THREE.Vector3().copy(camera.position).sub(controls.target);
+      const spherical = new THREE.Spherical().setFromVector3(offset);
+
+      // Rotate theta (azimuthal)
+      spherical.theta += angleIncrement;
+
+      // Apply back
+      offset.setFromSpherical(spherical);
+      camera.position.copy(controls.target).add(offset);
+
+      controls.update();
+    }
+  });
+
+  return (
+    <OrbitControls
+      ref={controlsRef}
+      target={[CAMERA_LOOK_AT[0], CAMERA_LOOK_AT[1], CAMERA_LOOK_AT[2]]}
+      enableDamping
+      dampingFactor={0.05}
+      minPolarAngle={CAMERA_MIN_POLAR}
+      maxPolarAngle={CAMERA_MAX_POLAR}
+      minDistance={CAMERA_MIN_DISTANCE}
+      maxDistance={CAMERA_MAX_DISTANCE}
+      enablePan
+      enableZoom
+      makeDefault
+    />
+  );
+}
+
+
+========== CentralPark.jsx ==========
+/* ═══════════════════════════════════════════════════════════════
+   CentralPark.jsx — Green lawn, pathways, fountain, flag, hedges
+   ═══════════════════════════════════════════════════════════════ */
+
+import React, { useMemo, useRef } from 'react';
+import * as THREE from 'three';
+import { useFrame } from '@react-three/fiber';
+import { CENTRAL_PARK_RADIUS } from '../config/constants';
+import useStore from '../store/useStore';
+
+const PARK_RADIUS = CENTRAL_PARK_RADIUS - 5; // 145m
+const LAWN_COLOR = '#3a7a3a';
+const PATH_COLOR = '#b0a080';
+const PARK_Y = 0.05;
+
+/* ── Green lawn ────────────────────────────────────────── */
+function Lawn({ hologramMode }) {
+  return (
+    <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, PARK_Y, 0]} receiveShadow>
+      <circleGeometry args={[PARK_RADIUS, 96]} />
+      {hologramMode ? (
+        <meshBasicMaterial color="#00e5ff" wireframe transparent opacity={0.2} />
+      ) : (
+        <meshStandardMaterial color={LAWN_COLOR} roughness={0.92} metalness={0.02} />
+      )}
+    </mesh>
+  );
+}
+
+/* ── Crossing pathways (4 paths at 0°/90°/45°/135°) ──── */
+function Pathways({ hologramMode }) {
+  const paths = useMemo(() => {
+    if (hologramMode) return [];
+    const angles = [0, Math.PI / 2, Math.PI / 4, (3 * Math.PI) / 4];
+    return angles.map((angle, i) => ({
+      key: i,
+      position: [0, PARK_Y + 0.01, 0],
+      rotation: [-Math.PI / 2, 0, angle],
+    }));
+  }, [hologramMode]);
+
+  return (
+    <>
+      {paths.map((p) => (
+        <mesh key={p.key} position={p.position} rotation={p.rotation} receiveShadow>
+          <planeGeometry args={[3, PARK_RADIUS * 2 - 10]} />
+          <meshStandardMaterial color={PATH_COLOR} roughness={0.8} metalness={0.05} />
+        </mesh>
+      ))}
+    </>
+  );
+}
+
+/* ── Central fountain ──────────────────────────────────── */
+function Fountain({ hologramMode }) {
+  const waterRef = useRef();
+
+  // Animate water emissive pulsing
+  useFrame((state) => {
+    if (waterRef.current && !hologramMode) {
+      const t = state.clock.elapsedTime;
+      waterRef.current.emissiveIntensity = 0.3 + Math.sin(t * 2) * 0.15;
+    }
+  });
+
+  if (hologramMode) {
+    return (
+      <group position={[0, PARK_Y, 0]}>
+        <mesh position={[0, 0.4, 0]}>
+          <cylinderGeometry args={[12, 13, 0.8, 48]} />
+          <meshBasicMaterial color="#00e5ff" wireframe transparent opacity={0.4} />
+        </mesh>
+      </group>
+    );
+  }
+
+  return (
+    <group position={[0, PARK_Y, 0]}>
+      {/* Outer basin */}
+      <mesh position={[0, 0.4, 0]} receiveShadow>
+        <cylinderGeometry args={[12, 13, 0.8, 48]} />
+        <meshStandardMaterial color="#c0b8a0" roughness={0.6} metalness={0.15} />
+      </mesh>
+
+      {/* Water surface */}
+      <mesh position={[0, 0.85, 0]}>
+        <cylinderGeometry args={[11.5, 11.5, 0.1, 48]} />
+        <meshStandardMaterial
+          ref={waterRef}
+          color="#4488aa"
+          roughness={0.1}
+          metalness={0.3}
+          emissive="#88ccff"
+          emissiveIntensity={0.3}
+          transparent
+          opacity={0.8}
+        />
+      </mesh>
+
+      {/* Inner pedestal */}
+      <mesh position={[0, 1.5, 0]}>
+        <cylinderGeometry args={[4, 5, 2.2, 32]} />
+        <meshStandardMaterial color="#d0c8b0" roughness={0.5} metalness={0.1} />
+      </mesh>
+
+      {/* Upper basin */}
+      <mesh position={[0, 3, 0]}>
+        <cylinderGeometry args={[5.5, 4, 1, 32]} />
+        <meshStandardMaterial color="#c0b8a0" roughness={0.6} metalness={0.15} />
+      </mesh>
+
+      {/* Upper water */}
+      <mesh position={[0, 3.55, 0]}>
+        <cylinderGeometry args={[5, 5, 0.1, 32]} />
+        <meshStandardMaterial
+          color="#4488aa"
+          roughness={0.1}
+          metalness={0.3}
+          emissive="#88ccff"
+          emissiveIntensity={0.35}
+          transparent
+          opacity={0.8}
+        />
+      </mesh>
+
+      {/* Central spout */}
+      <mesh position={[0, 5, 0]}>
+        <cylinderGeometry args={[0.4, 0.6, 3, 16]} />
+        <meshStandardMaterial color="#d0c8b0" roughness={0.5} metalness={0.1} />
+      </mesh>
+    </group>
+  );
+}
+
+/* ── Flag pole with Indian tricolor ───────────────────── */
+function FlagPole({ hologramMode }) {
+  if (hologramMode) return null;
+  return (
+    <group position={[0, PARK_Y, 0]}>
+      {/* Pole */}
+      <mesh position={[0, 12.5, 0]}>
+        <cylinderGeometry args={[0.08, 0.12, 25, 8]} />
+        <meshStandardMaterial color="#888888" roughness={0.3} metalness={0.7} />
+      </mesh>
+
+      {/* Saffron stripe */}
+      <mesh position={[1.5, 24, 0]}>
+        <planeGeometry args={[3, 1]} />
+        <meshStandardMaterial color="#FF9933" roughness={0.6} side={THREE.DoubleSide} />
+      </mesh>
+
+      {/* White stripe */}
+      <mesh position={[1.5, 23, 0]}>
+        <planeGeometry args={[3, 1]} />
+        <meshStandardMaterial color="#FFFFFF" roughness={0.6} side={THREE.DoubleSide} />
+      </mesh>
+
+      {/* Green stripe */}
+      <mesh position={[1.5, 22, 0]}>
+        <planeGeometry args={[3, 1]} />
+        <meshStandardMaterial color="#138808" roughness={0.6} side={THREE.DoubleSide} />
+      </mesh>
+    </group>
+  );
+}
+
+/* ── Hedge ring at perimeter ──────────────────────────── */
+function HedgeRing({ hologramMode }) {
+  const hedges = useMemo(() => {
+    if (hologramMode) return [];
+    const items = [];
+    const hedgeR = PARK_RADIUS - 2;
+    const count = 120;
+    for (let i = 0; i < count; i++) {
+      const angle = (i / count) * Math.PI * 2;
+      items.push({
+        key: i,
+        position: [
+          Math.cos(angle) * hedgeR,
+          PARK_Y + 0.6,
+          Math.sin(angle) * hedgeR,
+        ],
+        rotation: [0, angle, 0],
+      });
+    }
+    return items;
+  }, [hologramMode]);
+
+  return (
+    <>
+      {hedges.map((h) => (
+        <mesh key={h.key} position={h.position} rotation={h.rotation} castShadow>
+          <boxGeometry args={[2.2, 1.2, 1.0]} />
+          <meshStandardMaterial color="#2a6a2a" roughness={0.9} metalness={0.02} />
+        </mesh>
+      ))}
+    </>
+  );
+}
+
+export default function CentralPark() {
+  const toggleJunctionPanel = useStore((s) => s.toggleJunctionPanel);
+  const hologramMode = useStore((s) => s.hologramMode);
+
+  return (
+    <group 
+      name="central-park" 
+      onClick={(e) => {
+        e.stopPropagation();
+        toggleJunctionPanel();
+      }}
+      onPointerOver={(e) => {
+        e.stopPropagation();
+        document.body.style.cursor = 'pointer';
+      }}
+      onPointerOut={(e) => {
+        document.body.style.cursor = 'auto';
+      }}
+    >
+      <Lawn hologramMode={hologramMode} />
+      <Pathways hologramMode={hologramMode} />
+      <Fountain hologramMode={hologramMode} />
+      <FlagPole hologramMode={hologramMode} />
+      <HedgeRing hologramMode={hologramMode} />
+    </group>
+  );
+}
+
+
+========== Ground.jsx ==========
+/* ═══════════════════════════════════════════════════════════════
+   Ground.jsx — Large ground plane with subtle CP highlight
+   ═══════════════════════════════════════════════════════════════ */
+
+import React, { useMemo } from 'react';
+import * as THREE from 'three';
+import { MeshReflectorMaterial, Grid } from '@react-three/drei';
+import useStore from '../store/useStore';
+import { OUTER_CIRCLE_RADIUS, OUTER_ROAD_WIDTH } from '../config/constants';
+
+export default function Ground() {
+  const rainMode = useStore((s) => s.rainMode);
+  const hologramMode = useStore((s) => s.hologramMode);
+
+  // Subtle lighter circle under CP using a canvas texture
+  const groundTexture = useMemo(() => {
+    const size = 2048;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+
+    // Base dark asphalt
+    ctx.fillStyle = '#1a1a1a';
+    ctx.fillRect(0, 0, size, size);
+
+    // Subtle lighter area under CP — radial gradient at center
+    const cpRadius = (OUTER_CIRCLE_RADIUS + OUTER_ROAD_WIDTH + 80) / 2000; // normalized
+    const gradient = ctx.createRadialGradient(
+      size / 2, size / 2, 0,
+      size / 2, size / 2, cpRadius * size
+    );
+    gradient.addColorStop(0, 'rgba(60, 58, 54, 0.6)');
+    gradient.addColorStop(0.7, 'rgba(50, 48, 45, 0.3)');
+    gradient.addColorStop(1, 'rgba(26, 26, 26, 0)');
+
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, size, size);
+
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.wrapS = texture.wrapT = THREE.ClampToEdgeWrapping;
+    return texture;
+  }, []);
+
+  return (
+    <group>
+      <mesh
+        rotation={[-Math.PI / 2, 0, 0]}
+        position={[0, -0.1, 0]}
+        receiveShadow
+      >
+        <planeGeometry args={[2000, 2000]} />
+        {hologramMode ? (
+          <meshBasicMaterial color="#000000" />
+        ) : rainMode ? (
+          <MeshReflectorMaterial
+            map={groundTexture}
+            blur={[300, 100]}
+            resolution={1024}
+            mixBlur={1.2}
+            mixStrength={2.5}
+            roughness={0.2}
+            metalness={0.8}
+            depthScale={1}
+            minDepthThreshold={0.4}
+            maxDepthThreshold={1.4}
+            color="#151515"
+            mirror={0.7}
+          />
+        ) : (
+          <meshStandardMaterial
+            map={groundTexture}
+            roughness={0.95}
+            metalness={0.05}
+            color="#2a2a2a"
+          />
+        )}
+      </mesh>
+      
+      {hologramMode && (
+        <Grid 
+          position={[0, -0.09, 0]} 
+          args={[2000, 2000]} 
+          cellSize={10} 
+          cellThickness={1} 
+          cellColor="#00e5ff" 
+          sectionSize={100} 
+          sectionThickness={1.5} 
+          sectionColor="#00e5ff" 
+          fadeDistance={600} 
+          fadeStrength={1} 
+        />
+      )}
+    </group>
+  );
+}
+
+
+========== IncidentMarkers.jsx ==========
+import React, { useMemo, useRef } from 'react';
+import { useFrame } from '@react-three/fiber';
+import * as THREE from 'three';
+import {
+  INNER_CIRCLE_RADIUS,
+  MIDDLE_CIRCLE_RADIUS,
+  OUTER_CIRCLE_RADIUS,
+  RADIAL_ROAD_WIDTH,
+} from '../config/constants';
+import useStore from '../store/useStore';
+
+const MARKER_Y = 0.18;
+
+const INCIDENT_POSITIONS = {
+  closure: { radius: MIDDLE_CIRCLE_RADIUS + 8, angle: Math.PI * 0.2 },
+  congestion: { radius: INNER_CIRCLE_RADIUS + 10, angle: Math.PI * 1.1 },
+  weather: { radius: OUTER_CIRCLE_RADIUS + RADIAL_ROAD_WIDTH * 0.35, angle: Math.PI * 1.65 },
+};
+
+function getIncidentColor(severity) {
+  if (severity === 'high') return '#ff5050';
+  if (severity === 'medium') return '#ffaa00';
+  return '#00e5ff';
+}
+
+function markerTransform(incident, index) {
+  const base = INCIDENT_POSITIONS[incident.type] ?? {
+    radius: MIDDLE_CIRCLE_RADIUS + 10,
+    angle: index * Math.PI * 0.52,
+  };
+  const radius = base.radius + index * 5;
+  const angle = base.angle + index * 0.16;
+
+  return {
+    position: [Math.cos(angle) * radius, MARKER_Y, Math.sin(angle) * radius],
+    rotation: [-Math.PI / 2, 0, 0],
+  };
+}
+
+function IncidentMarker({ incident, index }) {
+  const groupRef = useRef();
+  const color = getIncidentColor(incident.severity);
+  const { position, rotation } = useMemo(
+    () => markerTransform(incident, index),
+    [incident, index]
+  );
+
+  useFrame((state) => {
+    if (!groupRef.current) return;
+    const pulse = 1 + Math.sin(state.clock.elapsedTime * 3 + index) * 0.12;
+    groupRef.current.scale.setScalar(pulse);
+  });
+
+  return (
+    <group ref={groupRef} position={position}>
+      <mesh rotation={rotation} receiveShadow>
+        <ringGeometry args={[3.8, 4.7, 48]} />
+        <meshBasicMaterial
+          color={color}
+          transparent
+          opacity={0.75}
+          depthWrite={false}
+          side={THREE.DoubleSide}
+        />
+      </mesh>
+      <mesh position={[0, 1.8, 0]} castShadow receiveShadow>
+        <coneGeometry args={[1.2, 3.6, 24]} />
+        <meshStandardMaterial color={color} roughness={0.45} metalness={0.1} />
+      </mesh>
+      <pointLight color={color} intensity={0.8} distance={28} decay={2} />
+    </group>
+  );
+}
+
+export default function IncidentMarkers() {
+  const incidents = useStore((s) => s.incidents);
+  const hologramMode = useStore((s) => s.hologramMode);
+
+  if (hologramMode || incidents.length === 0) return null;
+
+  return (
+    <group name="incident-markers">
+      {incidents.map((incident, index) => (
+        <IncidentMarker key={incident.id} incident={incident} index={index} />
+      ))}
+    </group>
+  );
+}
+
+
+========== Labels.jsx ==========
+import React from 'react';
+import { Html } from '@react-three/drei';
+import useStore from '../store/useStore';
+
+function FloatingLabel({ position, title, subtitle }) {
+  const hologramMode = useStore((s) => s.hologramMode);
+
+  return (
+    <Html position={position} center zIndexRange={[100, 0]}>
+      <div
+        style={{
+          background: hologramMode ? 'rgba(0, 229, 255, 0.1)' : 'rgba(10, 10, 20, 0.7)',
+          backdropFilter: 'blur(8px)',
+          border: `1px solid ${hologramMode ? 'rgba(0, 229, 255, 0.4)' : 'rgba(255, 255, 255, 0.1)'}`,
+          padding: '8px 12px',
+          borderRadius: '8px',
+          color: hologramMode ? '#00e5ff' : '#ffffff',
+          fontFamily: 'Inter, sans-serif',
+          pointerEvents: 'none',
+          boxShadow: hologramMode ? '0 0 10px rgba(0, 229, 255, 0.3)' : 'none',
+          transform: 'translateY(-20px)',
+          transition: 'all 0.3s ease',
+        }}
+      >
+        <div style={{ fontSize: '12px', fontWeight: 'bold', textTransform: 'uppercase', letterSpacing: '1px' }}>
+          {title}
+        </div>
+        {subtitle && (
+          <div style={{ fontSize: '10px', opacity: 0.7, marginTop: '2px', fontFamily: 'JetBrains Mono, monospace' }}>
+            {subtitle}
+          </div>
+        )}
+      </div>
+      {/* Small dot connecting the label to the ground */}
+      <div 
+        style={{
+          width: '2px',
+          height: '20px',
+          background: hologramMode ? 'rgba(0, 229, 255, 0.5)' : 'rgba(255, 255, 255, 0.3)',
+          margin: '0 auto',
+        }}
+      />
+    </Html>
+  );
+}
+
+export default function Labels() {
+  return (
+    <group name="floating-labels">
+      <FloatingLabel position={[0, 10, 0]} title="Central Park" subtitle="Rajiv Chowk Metro" />
+      <FloatingLabel position={[220, 15, 0]} title="Inner Circle" subtitle="Block A" />
+      <FloatingLabel position={[-320, 20, -100]} title="Outer Circle" subtitle="Radial Road 4" />
+      <FloatingLabel position={[0, 12, 195]} title="Palika Bazaar" subtitle="Underground Market" />
+    </group>
+  );
+}
+
+
+========== Lighting.jsx ==========
+/* ═══════════════════════════════════════════════════════════════
+   Lighting.jsx — Day/night/rain responsive scene lighting
+   ═══════════════════════════════════════════════════════════════ */
+
+import React, { useRef, useMemo } from 'react';
+import * as THREE from 'three';
+import { useFrame, useThree } from '@react-three/fiber';
+import { Environment } from '@react-three/drei';
+import useStore from '../store/useStore';
+import {
+  SUN_AZIMUTH,
+  SUN_ELEVATION,
+  SUN_INTENSITY,
+  HEMI_SKY_COLOR,
+  HEMI_GROUND_COLOR,
+  HEMI_INTENSITY,
+  FOG_COLOR_DAY,
+  FOG_NEAR_DAY,
+  FOG_FAR_DAY,
+  FOG_COLOR_NIGHT,
+  FOG_NEAR_NIGHT,
+  FOG_FAR_NIGHT,
+  FOG_COLOR_RAIN,
+  FOG_NEAR_RAIN,
+  FOG_FAR_RAIN,
+} from '../config/constants';
+
+/* ── Compute sun direction from timeOfDay ──── */
+function computeSunPosition(timeOfDay) {
+  let elevation = -90;
+  if (timeOfDay >= 6 && timeOfDay <= 18) {
+    const t = (timeOfDay - 6) / 12;
+    elevation = Math.sin(t * Math.PI) * 60;
+  } else {
+    elevation = -30;
+  }
+  
+  const azimuth = ((timeOfDay - 6) / 24) * 360 + SUN_AZIMUTH;
+
+  const azRad = THREE.MathUtils.degToRad(azimuth);
+  const elRad = THREE.MathUtils.degToRad(elevation);
+  const dist = 400;
+  return new THREE.Vector3(
+    Math.cos(elRad) * Math.sin(azRad) * dist,
+    Math.sin(elRad) * dist,
+    Math.cos(elRad) * Math.cos(azRad) * dist
+  );
+}
+
+/* ── Smooth lerp for color ───────────────────────────── */
+function lerpColor(current, target, alpha) {
+  current.lerp(target, alpha);
+}
+
+function getTargets(timeOfDay, rainMode) {
+  const night = {
+    dirColor: new THREE.Color('#4466aa'),
+    dirIntensity: 0.08,
+    hemiSky: new THREE.Color('#0a0a2a'),
+    hemiGround: new THREE.Color('#332200'),
+    hemiIntensity: 0.15,
+    ambientIntensity: 0.05,
+    fogColor: new THREE.Color(FOG_COLOR_NIGHT),
+    fogNear: FOG_NEAR_NIGHT,
+    fogFar: FOG_FAR_NIGHT,
+  };
+  const rain = {
+    dirColor: new THREE.Color('#aaaaaa'),
+    dirIntensity: 0.8,
+    hemiSky: new THREE.Color('#666688'),
+    hemiGround: new THREE.Color('#554433'),
+    hemiIntensity: 0.35,
+    ambientIntensity: 0.25,
+    fogColor: new THREE.Color(FOG_COLOR_RAIN),
+    fogNear: FOG_NEAR_RAIN,
+    fogFar: FOG_FAR_RAIN,
+  };
+  const day = {
+    dirColor: new THREE.Color('#ffeedd'),
+    dirIntensity: SUN_INTENSITY,
+    hemiSky: new THREE.Color(HEMI_SKY_COLOR),
+    hemiGround: new THREE.Color(HEMI_GROUND_COLOR),
+    hemiIntensity: HEMI_INTENSITY,
+    ambientIntensity: 0.15,
+    fogColor: new THREE.Color(FOG_COLOR_DAY),
+    fogNear: FOG_NEAR_DAY,
+    fogFar: FOG_FAR_DAY,
+  };
+  const goldenHour = {
+    dirColor: new THREE.Color('#ff8844'),
+    dirIntensity: SUN_INTENSITY * 0.8,
+    hemiSky: new THREE.Color('#ffbb88'),
+    hemiGround: new THREE.Color('#553322'),
+    hemiIntensity: HEMI_INTENSITY * 0.7,
+    ambientIntensity: 0.1,
+    fogColor: new THREE.Color('#ffaa66'),
+    fogNear: FOG_NEAR_DAY * 0.8,
+    fogFar: FOG_FAR_DAY * 0.8,
+  };
+  
+  if (rainMode) return rain;
+  
+  let c1, c2, t;
+  if (timeOfDay >= 5 && timeOfDay < 7) {
+    c1 = night; c2 = goldenHour; t = (timeOfDay - 5) / 2;
+  } else if (timeOfDay >= 7 && timeOfDay < 10) {
+    c1 = goldenHour; c2 = day; t = (timeOfDay - 7) / 3;
+  } else if (timeOfDay >= 10 && timeOfDay < 16) {
+    c1 = day; c2 = day; t = 0;
+  } else if (timeOfDay >= 16 && timeOfDay < 19) {
+    c1 = day; c2 = goldenHour; t = (timeOfDay - 16) / 3;
+  } else if (timeOfDay >= 19 && timeOfDay < 21) {
+    c1 = goldenHour; c2 = night; t = (timeOfDay - 19) / 2;
+  } else {
+    c1 = night; c2 = night; t = 0;
+  }
+  
+  return {
+    dirColor: c1.dirColor.clone().lerp(c2.dirColor, t),
+    dirIntensity: THREE.MathUtils.lerp(c1.dirIntensity, c2.dirIntensity, t),
+    hemiSky: c1.hemiSky.clone().lerp(c2.hemiSky, t),
+    hemiGround: c1.hemiGround.clone().lerp(c2.hemiGround, t),
+    hemiIntensity: THREE.MathUtils.lerp(c1.hemiIntensity, c2.hemiIntensity, t),
+    ambientIntensity: THREE.MathUtils.lerp(c1.ambientIntensity, c2.ambientIntensity, t),
+    fogColor: c1.fogColor.clone().lerp(c2.fogColor, t),
+    fogNear: THREE.MathUtils.lerp(c1.fogNear, c2.fogNear, t),
+    fogFar: THREE.MathUtils.lerp(c1.fogFar, c2.fogFar, t),
+  };
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   Main Lighting component
+   ═══════════════════════════════════════════════════════════════ */
+export default function Lighting() {
+  const timeOfDay = useStore((s) => s.timeOfDay);
+  const setTimeOfDay = useStore((s) => s.setTimeOfDay);
+  const timePlaying = useStore((s) => s.timePlaying);
+  const rainMode = useStore((s) => s.rainMode);
+
+  const dirLightRef = useRef();
+  const hemiLightRef = useRef();
+  const ambientRef = useRef();
+  const { scene } = useThree();
+
+  const sunPos = useMemo(() => computeSunPosition(timeOfDay), [timeOfDay]);
+  const targets = useMemo(() => getTargets(timeOfDay, rainMode), [timeOfDay, rainMode]);
+
+  // Smooth transitions every frame
+  useFrame((_, delta) => {
+    if (timePlaying) {
+      let newTime = timeOfDay + delta * 0.5; // 0.5 hours per real second
+      if (newTime > 24) newTime = 0;
+      setTimeOfDay(newTime);
+    }
+
+    const alpha = Math.min(1, delta * 2); // ~2s transition
+
+    if (dirLightRef.current) {
+      lerpColor(dirLightRef.current.color, targets.dirColor, alpha);
+      dirLightRef.current.intensity = THREE.MathUtils.lerp(
+        dirLightRef.current.intensity,
+        targets.dirIntensity,
+        alpha
+      );
+      dirLightRef.current.position.lerp(sunPos, alpha);
+    }
+
+    if (hemiLightRef.current) {
+      lerpColor(hemiLightRef.current.color, targets.hemiSky, alpha);
+      lerpColor(hemiLightRef.current.groundColor, targets.hemiGround, alpha);
+      hemiLightRef.current.intensity = THREE.MathUtils.lerp(
+        hemiLightRef.current.intensity,
+        targets.hemiIntensity,
+        alpha
+      );
+    }
+
+    if (ambientRef.current) {
+      ambientRef.current.intensity = THREE.MathUtils.lerp(
+        ambientRef.current.intensity,
+        targets.ambientIntensity,
+        alpha
+      );
+    }
+
+    // Dynamic fog
+    if (!scene.fog) {
+      scene.fog = new THREE.Fog(targets.fogColor, targets.fogNear, targets.fogFar);
+    } else {
+      lerpColor(scene.fog.color, targets.fogColor, alpha);
+      scene.fog.near = THREE.MathUtils.lerp(scene.fog.near, targets.fogNear, alpha);
+      scene.fog.far = THREE.MathUtils.lerp(scene.fog.far, targets.fogFar, alpha);
+    }
+  });
+
+  return (
+    <group name="lighting">
+      {/* ── Directional sunlight ── */}
+      <directionalLight
+        ref={dirLightRef}
+        position={[sunPos.x, sunPos.y, sunPos.z]}
+        color="#ffeedd"
+        intensity={SUN_INTENSITY}
+        castShadow
+        shadow-mapSize-width={2048}
+        shadow-mapSize-height={2048}
+        shadow-camera-left={-400}
+        shadow-camera-right={400}
+        shadow-camera-top={400}
+        shadow-camera-bottom={-400}
+        shadow-camera-near={1}
+        shadow-camera-far={1200}
+        shadow-bias={-0.0005}
+      />
+
+      {/* ── Hemisphere light ── */}
+      <hemisphereLight
+        ref={hemiLightRef}
+        color={HEMI_SKY_COLOR}
+        groundColor={HEMI_GROUND_COLOR}
+        intensity={HEMI_INTENSITY}
+      />
+
+      {/* ── Subtle ambient for deep shadows ── */}
+      <ambientLight ref={ambientRef} color="#ffffff" intensity={0.15} />
+
+      {/* ── Photorealistic HDRI Environment Reflections ── */}
+      <Environment preset="city" />
+    </group>
+  );
+}
+
+
+========== PostFX.jsx ==========
+import React, { useMemo, useRef } from 'react';
+import { useThree, useFrame } from '@react-three/fiber';
+import {
+  EffectComposer,
+  Bloom,
+  Vignette,
+  BrightnessContrast,
+  HueSaturation,
+} from '@react-three/postprocessing';
+import { N8AO } from '@react-three/postprocessing';
+import useStore from '../store/useStore';
+import {
+  BLOOM_INTENSITY,
+  BLOOM_THRESHOLD,
+  SSAO_RADIUS,
+  SSAO_INTENSITY,
+  DOF_FOCUS_DISTANCE,
+  DOF_FOCAL_LENGTH,
+  DOF_BOKEH_SCALE,
+  VIGNETTE_OFFSET,
+  VIGNETTE_DARKNESS,
+} from '../config/constants';
+
+export default function PostFX() {
+  const nightMode = useStore((s) => s.nightMode);
+  const rainMode = useStore((s) => s.rainMode);
+  const { camera } = useThree();
+  const dofRef = useRef();
+
+  const settings = useMemo(() => {
+    let bloomInt = BLOOM_INTENSITY;
+    let brightness = 0.02;
+    let contrast = 0.05;
+    let saturation = 0.08;
+    let hue = 0.02;
+
+    if (nightMode) {
+      bloomInt *= 1.5;
+      brightness = -0.03;
+    }
+
+    if (rainMode) {
+      saturation = -0.05;
+      contrast = 0.08;
+    }
+
+    return { bloomInt, brightness, contrast, saturation, hue };
+  }, [nightMode, rainMode]);
+
+  // Depth of Field was removed to keep vehicles crisp.
+
+  return (
+    <EffectComposer multisampling={8}>
+      <Bloom
+        luminanceThreshold={BLOOM_THRESHOLD}
+        intensity={settings.bloomInt}
+        mipmapBlur
+      />
+      <N8AO
+        aoRadius={SSAO_RADIUS}
+        intensity={SSAO_INTENSITY}
+      />
+      {/* DepthOfField removed due to blurriness issues */}
+      <Vignette
+        offset={VIGNETTE_OFFSET}
+        darkness={VIGNETTE_DARKNESS}
+      />
+      <BrightnessContrast
+        brightness={settings.brightness}
+        contrast={settings.contrast}
+      />
+      <HueSaturation
+        hue={settings.hue}
+        saturation={settings.saturation}
+      />
+    </EffectComposer>
+  );
+}
+
+
+========== Rain.jsx ==========
+/* ═══════════════════════════════════════════════════════════════
+   Rain — Points-based particle system (5 000 rain drops)
+   ═══════════════════════════════════════════════════════════════ */
+
+import React, { useRef, useMemo } from 'react';
+import { useFrame } from '@react-three/fiber';
+import * as THREE from 'three';
+import useStore from '../store/useStore';
+
+const PARTICLE_COUNT = 5000;
+const BOX_W = 600;
+const BOX_H = 300;
+const BOX_D = 600;
+const RAIN_SPEED = 120; // units per second
+
+export default function Rain() {
+  const rainMode = useStore((s) => s.rainMode);
+  const weatherData = useStore((s) => s.weatherData);
+  const liveRain =
+    (weatherData.precipitationMm ?? 0) > 0.2 || (weatherData.rainMm ?? 0) > 0.2;
+  const visibleRain = rainMode || liveRain;
+  const pointsRef = useRef();
+
+  // Generate initial random positions
+  const positions = useMemo(() => {
+    const arr = new Float32Array(PARTICLE_COUNT * 3);
+    for (let i = 0; i < PARTICLE_COUNT; i++) {
+      arr[i * 3] = (Math.random() - 0.5) * BOX_W;       // x
+      arr[i * 3 + 1] = Math.random() * BOX_H;            // y
+      arr[i * 3 + 2] = (Math.random() - 0.5) * BOX_D;    // z
+    }
+    return arr;
+  }, []);
+
+  // Animate particles downward
+  useFrame((_, delta) => {
+    if (!visibleRain || !pointsRef.current) return;
+
+    const posAttr = pointsRef.current.geometry.attributes.position;
+    const arr = posAttr.array;
+    const dt = Math.min(delta, 0.05); // clamp to avoid huge jumps
+
+    for (let i = 0; i < PARTICLE_COUNT; i++) {
+      arr[i * 3 + 1] -= RAIN_SPEED * dt;
+
+      // Reset particle to top when it falls below ground
+      if (arr[i * 3 + 1] < 0) {
+        arr[i * 3 + 1] = 250 + Math.random() * 50;
+        arr[i * 3] = (Math.random() - 0.5) * BOX_W;
+        arr[i * 3 + 2] = (Math.random() - 0.5) * BOX_D;
+      }
+    }
+
+    posAttr.needsUpdate = true;
+  });
+
+  if (!visibleRain) return null;
+
+  return (
+    <points ref={pointsRef} frustumCulled={false}>
+      <bufferGeometry>
+        <bufferAttribute
+          attach="attributes-position"
+          count={PARTICLE_COUNT}
+          array={positions}
+          itemSize={3}
+        />
+      </bufferGeometry>
+      <pointsMaterial
+        size={0.5}
+        color="#aabbcc"
+        transparent
+        opacity={0.6}
+        sizeAttenuation
+        depthWrite={false}
+      />
+    </points>
+  );
+}
+
+
+========== Roads.jsx ==========
+/* ═══════════════════════════════════════════════════════════════
+   Roads.jsx — Concentric ring roads, radial roads, markings
+   ═══════════════════════════════════════════════════════════════ */
+
+import React, { useMemo, useRef } from 'react';
+import * as THREE from 'three';
+import { useFrame } from '@react-three/fiber';
+import useStore from '../store/useStore';
+import {
+  INNER_CIRCLE_RADIUS,
+  MIDDLE_CIRCLE_RADIUS,
+  OUTER_CIRCLE_RADIUS,
+  INNER_ROAD_WIDTH,
+  MIDDLE_ROAD_WIDTH,
+  OUTER_ROAD_WIDTH,
+  RADIAL_ROAD_WIDTH,
+  NUM_RADIAL_ROADS,
+  CENTRAL_PARK_RADIUS,
+} from '../config/constants';
+
+const ROAD_COLOR = '#3a3a3a';
+const ROAD_Y = 0.02;
+const MARKING_Y = 0.04;
+const SEGMENTS = 128;
+
+/* ── helper: ring road ───────────────────────────────── */
+function RingRoad({ radius, width, hologramMode, wetRoads }) {
+  const innerRadius = radius - width / 2;
+  const outerRadius = radius + width / 2;
+
+  return (
+    <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, ROAD_Y, 0]} receiveShadow>
+      <ringGeometry args={[innerRadius, outerRadius, SEGMENTS]} />
+      {hologramMode ? (
+        <meshBasicMaterial color="#00e5ff" wireframe transparent opacity={0.3} />
+      ) : (
+        <meshStandardMaterial
+          color={wetRoads ? '#2d3134' : ROAD_COLOR}
+          roughness={wetRoads ? 0.38 : 0.85}
+          metalness={wetRoads ? 0.22 : 0.1}
+        />
+      )}
+    </mesh>
+  );
+}
+
+/* ── helper: lane markings (dashed center line on a ring road) ── */
+function RingLaneMarkings({ radius, count = 180, hologramMode }) {
+  const dashes = useMemo(() => {
+    if (hologramMode) return null; // Hide markings in hologram mode
+    const items = [];
+    for (let i = 0; i < count; i += 2) {
+      const angle = (i / count) * Math.PI * 2;
+      const x = Math.cos(angle) * radius;
+      const z = Math.sin(angle) * radius;
+      items.push(
+        <mesh
+          key={i}
+          position={[x, MARKING_Y, z]}
+          rotation={[-Math.PI / 2, 0, -angle + Math.PI / 2]}
+        >
+          <planeGeometry args={[0.3, (2 * Math.PI * radius) / count * 0.7]} />
+          <meshStandardMaterial color="#cccccc" roughness={0.5} />
+        </mesh>
+      );
+    }
+    return items;
+  }, [radius, count, hologramMode]);
+
+  return <>{dashes}</>;
+}
+
+/* ── helper: radial road ─────────────────────────────── */
+function RadialRoad({ angle, hologramMode, wetRoads }) {
+  const startR = CENTRAL_PARK_RADIUS;
+  const endR = OUTER_CIRCLE_RADIUS + OUTER_ROAD_WIDTH + 250;
+  const length = endR - startR;
+  const midR = startR + length / 2;
+
+  const x = Math.cos(angle) * midR;
+  const z = Math.sin(angle) * midR;
+
+  return (
+    <mesh
+      position={[x, ROAD_Y, z]}
+      rotation={[-Math.PI / 2, 0, -angle + Math.PI / 2]}
+      receiveShadow
+    >
+      <planeGeometry args={[RADIAL_ROAD_WIDTH, length]} />
+      {hologramMode ? (
+        <meshBasicMaterial color="#00e5ff" wireframe transparent opacity={0.3} />
+      ) : (
+        <meshStandardMaterial
+          color={wetRoads ? '#2d3134' : ROAD_COLOR}
+          roughness={wetRoads ? 0.38 : 0.85}
+          metalness={wetRoads ? 0.22 : 0.1}
+        />
+      )}
+    </mesh>
+  );
+}
+
+/* ── helper: dashed center-line on a radial road ─────── */
+function RadialLaneMarkings({ angle, hologramMode }) {
+  const startR = CENTRAL_PARK_RADIUS;
+  const endR = OUTER_CIRCLE_RADIUS + OUTER_ROAD_WIDTH + 250;
+  const dashLen = 3;
+  const gap = 3;
+
+  const dashes = useMemo(() => {
+    if (hologramMode) return null;
+    const items = [];
+    for (let r = startR; r < endR; r += dashLen + gap) {
+      const x = Math.cos(angle) * r;
+      const z = Math.sin(angle) * r;
+      items.push(
+        <mesh
+          key={r}
+          position={[x, MARKING_Y, z]}
+          rotation={[-Math.PI / 2, 0, -angle + Math.PI / 2]}
+        >
+          <planeGeometry args={[0.3, dashLen]} />
+          <meshStandardMaterial color="#cccccc" roughness={0.5} />
+        </mesh>
+      );
+    }
+    return items;
+  }, [angle, hologramMode]);
+
+  return <>{dashes}</>;
+}
+
+/* ── helper: zebra crossing at intersection ──────────── */
+function ZebraCrossing({ angle, radius, hologramMode }) {
+  const stripes = useMemo(() => {
+    if (hologramMode) return null;
+    const items = [];
+    const numStripes = 6;
+    const stripeWidth = 0.6;
+    const stripeGap = 0.7;
+    const crossingWidth = RADIAL_ROAD_WIDTH;
+    const perpAngle = angle + Math.PI / 2;
+
+    for (let i = 0; i < numStripes; i++) {
+      const offset = (i - numStripes / 2 + 0.5) * (stripeWidth + stripeGap);
+      const x = Math.cos(angle) * radius + Math.cos(perpAngle) * offset;
+      const z = Math.sin(angle) * radius + Math.sin(perpAngle) * offset;
+
+      items.push(
+        <mesh
+          key={i}
+          position={[x, MARKING_Y, z]}
+          rotation={[-Math.PI / 2, 0, -angle]}
+        >
+          <planeGeometry args={[crossingWidth * 0.85, stripeWidth]} />
+          <meshStandardMaterial color="#eeeeee" roughness={0.4} />
+        </mesh>
+      );
+    }
+    return items;
+  }, [angle, radius, hologramMode]);
+
+  return <>{stripes}</>;
+}
+
+/* ── Congestion overlay on ring roads ─────────────────── */
+function CongestionOverlay({ radius, width }) {
+  const congestionFactor = useStore((s) => s.getCongestionFactor());
+  const innerRadius = radius - width / 2;
+  const outerRadius = radius + width / 2;
+
+  const overlayColor = useMemo(() => {
+    if (congestionFactor > 0.7) return '#22aa22'; // green — free flow
+    if (congestionFactor > 0.4) return '#ddaa00'; // yellow — moderate
+    return '#cc2222';                              // red — congested
+  }, [congestionFactor]);
+
+  return (
+    <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, ROAD_Y + 0.005, 0]}>
+      <ringGeometry args={[innerRadius, outerRadius, SEGMENTS]} />
+      <meshStandardMaterial
+        color={overlayColor}
+        transparent
+        opacity={0.18}
+        roughness={0.8}
+        depthWrite={false}
+      />
+    </mesh>
+  );
+}
+
+/* ── Volumetric Heatmap Pillars ───────────────────────────── */
+function HeatmapPillars() {
+  const congestionFactor = useStore((s) => s.getCongestionFactor());
+  const hologramMode = useStore((s) => s.hologramMode);
+  const groupRef = useRef();
+
+  const color = useMemo(() => {
+    if (congestionFactor > 0.7) return new THREE.Color('#22aa22'); // green
+    if (congestionFactor > 0.4) return new THREE.Color('#ddaa00'); // yellow
+    return new THREE.Color('#ff2222');                             // red
+  }, [congestionFactor]);
+
+  useFrame((state) => {
+    if (!groupRef.current || hologramMode) return;
+    
+    // Pulse effect
+    const time = state.clock.elapsedTime;
+    const pulse = (Math.sin(time * 2) * 0.5 + 0.5) * 0.4 + 0.1; 
+    
+    // Base intensity depends on how bad traffic is (0 to 1)
+    // Congestion is worse when congestionFactor is LOWER (speed/freeFlow)
+    const severity = 1.0 - congestionFactor;
+    const targetOpacity = severity > 0.3 ? severity * pulse : 0.0;
+
+    groupRef.current.children.forEach((mesh) => {
+      mesh.material.opacity = THREE.MathUtils.lerp(mesh.material.opacity, targetOpacity, 0.05);
+      mesh.material.color.lerp(color, 0.05);
+    });
+  });
+
+  const pillars = useMemo(() => {
+    const items = [];
+    for (let i = 0; i < NUM_RADIAL_ROADS; i++) {
+      const angle = (i * Math.PI * 2) / NUM_RADIAL_ROADS;
+      const x = Math.cos(angle) * INNER_CIRCLE_RADIUS;
+      const z = Math.sin(angle) * INNER_CIRCLE_RADIUS;
+      
+      items.push(
+        <mesh key={i} position={[x, 30, z]}>
+          <cylinderGeometry args={[6, 6, 60, 16]} />
+          <meshBasicMaterial 
+            transparent 
+            opacity={0.0} 
+            blending={THREE.AdditiveBlending} 
+            depthWrite={false} 
+            side={THREE.DoubleSide}
+          />
+        </mesh>
+      );
+    }
+    return items;
+  }, []);
+
+  if (hologramMode) return null;
+
+  return <group ref={groupRef}>{pillars}</group>;
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   Main Roads Component
+   ═══════════════════════════════════════════════════════════════ */
+export default function Roads() {
+  const hologramMode = useStore((s) => s.hologramMode);
+  const weatherData = useStore((s) => s.weatherData);
+  const wetRoads =
+    (weatherData.precipitationMm ?? 0) > 0.2 || (weatherData.rainMm ?? 0) > 0.2;
+
+  const radialAngles = useMemo(() => {
+    const angles = [];
+    for (let i = 0; i < NUM_RADIAL_ROADS; i++) {
+      angles.push((i * Math.PI * 2) / NUM_RADIAL_ROADS);
+    }
+    return angles;
+  }, []);
+
+  // Radii for zebra crossings — just beyond each ring road outer edge
+  const crossingRadii = [
+    INNER_CIRCLE_RADIUS - INNER_ROAD_WIDTH * 0.5,
+    INNER_CIRCLE_RADIUS + INNER_ROAD_WIDTH * 0.5,
+    MIDDLE_CIRCLE_RADIUS - MIDDLE_ROAD_WIDTH * 0.5,
+    MIDDLE_CIRCLE_RADIUS + MIDDLE_ROAD_WIDTH * 0.5,
+    OUTER_CIRCLE_RADIUS - OUTER_ROAD_WIDTH * 0.5,
+    OUTER_CIRCLE_RADIUS + OUTER_ROAD_WIDTH * 0.5,
+  ];
+
+  return (
+    <group name="roads">
+      {/* ── Ring Roads ── */}
+      <RingRoad radius={INNER_CIRCLE_RADIUS} width={INNER_ROAD_WIDTH} hologramMode={hologramMode} wetRoads={wetRoads} />
+      <RingRoad radius={MIDDLE_CIRCLE_RADIUS} width={MIDDLE_ROAD_WIDTH} hologramMode={hologramMode} wetRoads={wetRoads} />
+      <RingRoad radius={OUTER_CIRCLE_RADIUS} width={OUTER_ROAD_WIDTH} hologramMode={hologramMode} wetRoads={wetRoads} />
+
+      {/* ── Congestion Overlays ── */}
+      {!hologramMode && (
+        <>
+          <CongestionOverlay radius={INNER_CIRCLE_RADIUS} width={INNER_ROAD_WIDTH} />
+          <CongestionOverlay radius={MIDDLE_CIRCLE_RADIUS} width={MIDDLE_ROAD_WIDTH} />
+          <CongestionOverlay radius={OUTER_CIRCLE_RADIUS} width={OUTER_ROAD_WIDTH} />
+        </>
+      )}
+
+      {/* ── Lane markings on ring roads ── */}
+      <RingLaneMarkings radius={INNER_CIRCLE_RADIUS} count={200} hologramMode={hologramMode} />
+      <RingLaneMarkings radius={MIDDLE_CIRCLE_RADIUS} count={260} hologramMode={hologramMode} />
+      <RingLaneMarkings radius={OUTER_CIRCLE_RADIUS} count={360} hologramMode={hologramMode} />
+
+      {/* ── Radial Roads ── */}
+      {radialAngles.map((angle, i) => (
+        <React.Fragment key={`radial-${i}`}>
+          <RadialRoad angle={angle} hologramMode={hologramMode} wetRoads={wetRoads} />
+          <RadialLaneMarkings angle={angle} hologramMode={hologramMode} />
+        </React.Fragment>
+      ))}
+
+      {/* ── Zebra Crossings at major intersections ── */}
+      {radialAngles.map((angle, i) =>
+        crossingRadii.map((r, j) => (
+          <ZebraCrossing key={`zebra-${i}-${j}`} angle={angle} radius={r} hologramMode={hologramMode} />
+        ))
+      )}
+
+      {/* ── Volumetric Heatmap Beams ── */}
+      <HeatmapPillars />
+    </group>
+  );
+}
+
+
+========== Scene.jsx ==========
+/* ═══════════════════════════════════════════════════════════════
+   Scene.jsx — Core 3D Scene Composition Component
+   Assembles all 3D environment components, simulation, lighting,
+   post-processing, and interactive camera controls.
+   ═══════════════════════════════════════════════════════════════ */
+
+import React from 'react';
+import Lighting from './Lighting';
+import SkyDome from './SkyDome';
+import Ground from './Ground';
+import Roads from './Roads';
+import Buildings from './Buildings';
+import CentralPark from './CentralPark';
+import Trees from './Trees';
+import StreetFurniture from './StreetFurniture';
+import TrafficSignals from './TrafficSignals';
+import Vehicles from './Vehicles';
+import IncidentMarkers from './IncidentMarkers';
+import AdaptiveOpsOverlay from './AdaptiveOpsOverlay';
+import CameraRig from './CameraRig';
+import PostFX from './PostFX';
+import Rain from './Rain';
+import Labels from './Labels';
+
+export default function Scene() {
+  return (
+    <>
+      {/* ── Lighting & Atmosphere ── */}
+      <Lighting />
+      <SkyDome />
+
+      {/* ── Environment Geometry ── */}
+      <Ground />
+      <Roads />
+      <Buildings />
+      <CentralPark />
+      <Trees />
+      <StreetFurniture />
+      <Labels />
+
+      {/* ── Simulation Elements ── */}
+      <TrafficSignals />
+      <Vehicles />
+      <IncidentMarkers />
+      <AdaptiveOpsOverlay />
+
+      {/* ── Particle Weather ── */}
+      <Rain />
+
+      {/* ── Interactive Controls ── */}
+      <CameraRig />
+
+      {/* ── Image Post-Processing ── */}
+      <PostFX />
+    </>
+  );
+}
+
+
+========== SkyDome.jsx ==========
+/* ═══════════════════════════════════════════════════════════════
+   SkyDome.jsx — Day sky, night stars, rain overcast
+   ═══════════════════════════════════════════════════════════════ */
+
+import React, { useMemo, useRef } from 'react';
+import * as THREE from 'three';
+import { useFrame } from '@react-three/fiber';
+import { Sky } from '@react-three/drei';
+import useStore from '../store/useStore';
+import { SUN_AZIMUTH, SUN_ELEVATION } from '../config/constants';
+
+/* ── Compute sun position based on timeOfDay ─────────────── */
+function computeSunPosition(timeOfDay) {
+  let elevation = -90;
+  if (timeOfDay >= 6 && timeOfDay <= 18) {
+    const t = (timeOfDay - 6) / 12;
+    elevation = Math.sin(t * Math.PI) * 60;
+  } else {
+    elevation = -30;
+  }
+  
+  const azimuth = ((timeOfDay - 6) / 24) * 360 + SUN_AZIMUTH;
+
+  const azRad = THREE.MathUtils.degToRad(azimuth);
+  const elRad = THREE.MathUtils.degToRad(elevation);
+  return {
+    vector: new THREE.Vector3(
+      Math.cos(elRad) * Math.sin(azRad),
+      Math.sin(elRad),
+      Math.cos(elRad) * Math.cos(azRad)
+    ),
+    azimuth,
+    elevation,
+  };
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   Night sky dome — inverted sphere with gradient + stars
+   ═══════════════════════════════════════════════════════════════ */
+function NightSky() {
+  // Night gradient texture
+  const nightTexture = useMemo(() => {
+    const size = 512;
+    const canvas = document.createElement('canvas');
+    canvas.width = 1;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+
+    const gradient = ctx.createLinearGradient(0, 0, 0, size);
+    gradient.addColorStop(0, '#000005');   // top — near black
+    gradient.addColorStop(0.3, '#050520'); // upper
+    gradient.addColorStop(0.7, '#0a0a3a'); // mid
+    gradient.addColorStop(1, '#111140');   // horizon — dark blue
+
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, 1, size);
+
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.wrapS = THREE.RepeatWrapping;
+    return texture;
+  }, []);
+
+  return (
+    <mesh>
+      <sphereGeometry args={[900, 32, 32]} />
+      <meshBasicMaterial map={nightTexture} side={THREE.BackSide} depthWrite={false} />
+    </mesh>
+  );
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   Stars — Points geometry for ~200 tiny stars
+   ═══════════════════════════════════════════════════════════════ */
+function Stars() {
+  const starsRef = useRef();
+
+  const [positions, sizes] = useMemo(() => {
+    const count = 200;
+    const pos = new Float32Array(count * 3);
+    const sz = new Float32Array(count);
+
+    // Deterministic RNG
+    let seed = 12345;
+    const rng = () => {
+      let t = (seed += 0x6d2b79f5);
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+
+    for (let i = 0; i < count; i++) {
+      // Random point on upper hemisphere
+      const theta = rng() * Math.PI * 2;
+      const phi = rng() * Math.PI * 0.45; // upper 45°
+      const r = 850;
+
+      pos[i * 3] = r * Math.cos(phi) * Math.cos(theta);
+      pos[i * 3 + 1] = r * Math.sin(phi) + 100; // ensure above horizon
+      pos[i * 3 + 2] = r * Math.cos(phi) * Math.sin(theta);
+
+      sz[i] = 1.5 + rng() * 3;
+    }
+
+    return [pos, sz];
+  }, []);
+
+  // Twinkle effect
+  useFrame((state) => {
+    if (starsRef.current) {
+      const sizes = starsRef.current.geometry.attributes.size;
+      const t = state.clock.elapsedTime;
+      for (let i = 0; i < sizes.count; i++) {
+        sizes.array[i] = (1.5 + Math.sin(t * 0.5 + i * 1.7) * 1.2);
+      }
+      sizes.needsUpdate = true;
+    }
+  });
+
+  return (
+    <points ref={starsRef}>
+      <bufferGeometry>
+        <bufferAttribute
+          attach="attributes-position"
+          array={positions}
+          count={positions.length / 3}
+          itemSize={3}
+        />
+        <bufferAttribute
+          attach="attributes-size"
+          array={sizes}
+          count={sizes.length}
+          itemSize={1}
+        />
+      </bufferGeometry>
+      <pointsMaterial
+        color="#ffffff"
+        size={2.5}
+        sizeAttenuation
+        transparent
+        opacity={0.9}
+        depthWrite={false}
+      />
+    </points>
+  );
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   Rain / overcast dome
+   ═══════════════════════════════════════════════════════════════ */
+function OvercastDome() {
+  const overcastTexture = useMemo(() => {
+    const size = 512;
+    const canvas = document.createElement('canvas');
+    canvas.width = 1;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+
+    const gradient = ctx.createLinearGradient(0, 0, 0, size);
+    gradient.addColorStop(0, '#6a6a6a');
+    gradient.addColorStop(0.4, '#7a7a7a');
+    gradient.addColorStop(0.8, '#8a8a8a');
+    gradient.addColorStop(1, '#999999');
+
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, 1, size);
+
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.wrapS = THREE.RepeatWrapping;
+    return texture;
+  }, []);
+
+  return (
+    <mesh>
+      <sphereGeometry args={[900, 32, 32]} />
+      <meshBasicMaterial map={overcastTexture} side={THREE.BackSide} depthWrite={false} />
+    </mesh>
+  );
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   Main SkyDome export
+   ═══════════════════════════════════════════════════════════════ */
+export default function SkyDome() {
+  const timeOfDay = useStore((s) => s.timeOfDay);
+  const nightMode = useStore((s) => s.nightMode);
+  const rainMode = useStore((s) => s.rainMode);
+  const weatherData = useStore((s) => s.weatherData);
+  const liveRain =
+    (weatherData.precipitationMm ?? 0) > 0.2 || (weatherData.rainMm ?? 0) > 0.2;
+  const overcastMode = rainMode || liveRain;
+
+  const sunData = useMemo(() => computeSunPosition(timeOfDay), [timeOfDay]);
+
+  // Day sky — drei <Sky>
+  if (!nightMode && !overcastMode) {
+    return (
+      <group name="sky-dome">
+        <Sky
+          sunPosition={[sunData.vector.x, sunData.vector.y, sunData.vector.z]}
+          turbidity={8}
+          rayleigh={2}
+          mieCoefficient={0.005}
+          mieDirectionalG={0.8}
+          inclination={sunData.elevation / 90}
+          azimuth={sunData.azimuth / 360}
+        />
+      </group>
+    );
+  }
+
+  // Night sky
+  if (nightMode && !overcastMode) {
+    return (
+      <group name="sky-dome">
+        <NightSky />
+        <Stars />
+      </group>
+    );
+  }
+
+  // Rain / overcast
+  return (
+    <group name="sky-dome">
+      <OvercastDome />
+    </group>
+  );
+}
+
+
+========== StreetFurniture.jsx ==========
+/* ═══════════════════════════════════════════════════════════════
+   StreetFurniture.jsx — Streetlights, traffic signal poles, signs
+   ═══════════════════════════════════════════════════════════════ */
+
+import React, { useMemo, useRef, useEffect } from 'react';
+import * as THREE from 'three';
+import useStore from '../store/useStore';
+import {
+  CENTRAL_PARK_RADIUS,
+  INNER_CIRCLE_RADIUS,
+  INNER_ROAD_WIDTH,
+  MIDDLE_CIRCLE_RADIUS,
+  MIDDLE_ROAD_WIDTH,
+  OUTER_CIRCLE_RADIUS,
+  OUTER_ROAD_WIDTH,
+  NUM_RADIAL_ROADS,
+} from '../config/constants';
+
+const POLE_COLOR = '#555555';
+const LIGHT_HEAD_COLOR = '#ddddcc';
+const METRO_BLUE = '#1f5fbf';
+const GLASS_BLUE = '#9fd8ff';
+const SHELTER_RED = '#9e2b25';
+const BOLLARD_COLOR = '#2d2d2d';
+
+/* Deterministic RNG */
+function createRng(seed) {
+  return function () {
+    let t = (seed += 0x6d2b79f5);
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   Generate streetlight positions around the three circles
+   ═══════════════════════════════════════════════════════════════ */
+function generateStreetlightPositions() {
+  const positions = [];
+
+  const circles = [
+    { radius: INNER_CIRCLE_RADIUS - 2, count: 24 },
+    { radius: INNER_CIRCLE_RADIUS + INNER_ROAD_WIDTH + 2, count: 24 },
+    { radius: MIDDLE_CIRCLE_RADIUS + MIDDLE_ROAD_WIDTH + 2, count: 16 },
+    { radius: OUTER_CIRCLE_RADIUS - 2, count: 16 },
+  ];
+
+  circles.forEach(({ radius, count }) => {
+    for (let i = 0; i < count; i++) {
+      const angle = (i / count) * Math.PI * 2;
+      positions.push({
+        x: Math.cos(angle) * radius,
+        z: Math.sin(angle) * radius,
+      });
+    }
+  });
+
+  return positions;
+}
+
+function generateMetroEntrancePositions() {
+  const radius = CENTRAL_PARK_RADIUS - 22;
+  return [0, Math.PI / 2, Math.PI, Math.PI * 1.5].map((angle) => ({
+    x: Math.cos(angle) * radius,
+    z: Math.sin(angle) * radius,
+    angle,
+  }));
+}
+
+function generateBusStopPositions() {
+  const radius = OUTER_CIRCLE_RADIUS + OUTER_ROAD_WIDTH + 32;
+  const positions = [];
+
+  for (let i = 0; i < NUM_RADIAL_ROADS; i++) {
+    const angle = (i / NUM_RADIAL_ROADS) * Math.PI * 2 + Math.PI / 16;
+    positions.push({
+      x: Math.cos(angle) * radius,
+      z: Math.sin(angle) * radius,
+      angle,
+    });
+  }
+
+  return positions;
+}
+
+function generateBollardPositions() {
+  const positions = [];
+  const rings = [
+    { radius: CENTRAL_PARK_RADIUS + 1.5, count: 96 },
+    { radius: INNER_CIRCLE_RADIUS + INNER_ROAD_WIDTH + 7, count: 72 },
+  ];
+
+  for (const ring of rings) {
+    for (let i = 0; i < ring.count; i++) {
+      const angle = (i / ring.count) * Math.PI * 2;
+      positions.push({
+        x: Math.cos(angle) * ring.radius,
+        z: Math.sin(angle) * ring.radius,
+      });
+    }
+  }
+
+  return positions;
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   Streetlights — instanced poles + light heads
+   ═══════════════════════════════════════════════════════════════ */
+function Streetlights() {
+  const nightMode = useStore((s) => s.nightMode);
+  const poleRef = useRef();
+  const armRef = useRef();
+  const headRef = useRef();
+
+  const poleGeo = useMemo(() => new THREE.CylinderGeometry(0.08, 0.1, 7, 8), []);
+  const armGeo = useMemo(() => new THREE.BoxGeometry(1.6, 0.08, 0.08), []);
+  const headGeo = useMemo(() => new THREE.SphereGeometry(0.34, 12, 8), []);
+
+  const lightPositions = useMemo(() => generateStreetlightPositions(), []);
+  const count = lightPositions.length;
+
+  useEffect(() => {
+    const poleMesh = poleRef.current;
+    const armMesh = armRef.current;
+    const headMesh = headRef.current;
+    if (!poleMesh || !armMesh || !headMesh) return;
+
+    const dummy = new THREE.Object3D();
+
+    for (let i = 0; i < count; i++) {
+      const { x, z } = lightPositions[i];
+
+      // Pole
+      dummy.position.set(x, 3.5, z);
+      dummy.scale.set(1, 1, 1);
+      dummy.rotation.set(0, 0, 0);
+      dummy.updateMatrix();
+      poleMesh.setMatrixAt(i, dummy.matrix);
+
+      const angle = Math.atan2(z, x);
+      const inwardX = -Math.cos(angle);
+      const inwardZ = -Math.sin(angle);
+
+      // Arm facing inward toward the road
+      dummy.position.set(x + inwardX * 0.75, 7.05, z + inwardZ * 0.75);
+      dummy.scale.set(1, 1, 1);
+      dummy.rotation.set(0, -angle, 0);
+      dummy.updateMatrix();
+      armMesh.setMatrixAt(i, dummy.matrix);
+
+      // Head at the end of the arm
+      dummy.position.set(x + inwardX * 1.55, 6.9, z + inwardZ * 1.55);
+      dummy.scale.set(1, 0.55, 1);
+      dummy.rotation.set(0, 0, 0);
+      dummy.updateMatrix();
+      headMesh.setMatrixAt(i, dummy.matrix);
+    }
+
+    poleMesh.instanceMatrix.needsUpdate = true;
+    armMesh.instanceMatrix.needsUpdate = true;
+    headMesh.instanceMatrix.needsUpdate = true;
+  }, [lightPositions, count]);
+
+  return (
+    <group name="streetlights">
+      {/* Poles */}
+      <instancedMesh ref={poleRef} args={[poleGeo, null, count]}>
+        <meshStandardMaterial color={POLE_COLOR} roughness={0.6} metalness={0.5} />
+      </instancedMesh>
+
+      {/* Arms */}
+      <instancedMesh ref={armRef} args={[armGeo, null, count]} castShadow>
+        <meshStandardMaterial color={POLE_COLOR} roughness={0.55} metalness={0.55} />
+      </instancedMesh>
+
+      {/* Light heads */}
+      <instancedMesh ref={headRef} args={[headGeo, null, count]}>
+        <meshStandardMaterial
+          color={LIGHT_HEAD_COLOR}
+          roughness={0.3}
+          metalness={0.2}
+          emissive="#ffdd88"
+          emissiveIntensity={nightMode ? 8 : 0.3}
+        />
+      </instancedMesh>
+    </group>
+  );
+}
+
+function MetroEntrances() {
+  const entrances = useMemo(() => generateMetroEntrancePositions(), []);
+
+  return (
+    <group name="metro-entrances">
+      {entrances.map((entry, idx) => (
+        <group
+          key={`metro-${idx}`}
+          position={[entry.x, 0.05, entry.z]}
+          rotation={[0, -entry.angle + Math.PI / 2, 0]}
+        >
+          <mesh position={[0, 0.08, 0]} receiveShadow>
+            <boxGeometry args={[8, 0.16, 5.2]} />
+            <meshStandardMaterial color="#262626" roughness={0.75} metalness={0.05} />
+          </mesh>
+          <mesh position={[0, 0.5, -1.1]} castShadow receiveShadow>
+            <boxGeometry args={[6.6, 0.7, 2.4]} />
+            <meshStandardMaterial color="#151515" roughness={0.8} metalness={0.05} />
+          </mesh>
+          <mesh position={[-3.7, 0.65, -0.2]} castShadow receiveShadow>
+            <boxGeometry args={[0.22, 1.1, 4.2]} />
+            <meshStandardMaterial color="#d5d0c4" roughness={0.7} metalness={0.05} />
+          </mesh>
+          <mesh position={[3.7, 0.65, -0.2]} castShadow receiveShadow>
+            <boxGeometry args={[0.22, 1.1, 4.2]} />
+            <meshStandardMaterial color="#d5d0c4" roughness={0.7} metalness={0.05} />
+          </mesh>
+          <mesh position={[0, 2.2, -0.15]} rotation={[0.16, 0, 0]} castShadow receiveShadow>
+            <boxGeometry args={[8.3, 0.22, 5.2]} />
+            <meshStandardMaterial
+              color={GLASS_BLUE}
+              roughness={0.2}
+              metalness={0.05}
+              transparent
+              opacity={0.48}
+            />
+          </mesh>
+          <mesh position={[0, 2.52, 2.45]} castShadow>
+            <boxGeometry args={[7.2, 1.0, 0.18]} />
+            <meshStandardMaterial color={METRO_BLUE} roughness={0.42} metalness={0.12} />
+          </mesh>
+          <mesh position={[-4.7, 2.4, 2.6]} castShadow>
+            <cylinderGeometry args={[0.36, 0.36, 1.8, 24]} />
+            <meshStandardMaterial color={METRO_BLUE} roughness={0.38} metalness={0.18} />
+          </mesh>
+          <mesh position={[4.7, 2.4, 2.6]} castShadow>
+            <cylinderGeometry args={[0.36, 0.36, 1.8, 24]} />
+            <meshStandardMaterial color={METRO_BLUE} roughness={0.38} metalness={0.18} />
+          </mesh>
+        </group>
+      ))}
+    </group>
+  );
+}
+
+function BusStops() {
+  const stops = useMemo(() => generateBusStopPositions(), []);
+
+  return (
+    <group name="bus-stops">
+      {stops.map((stop, idx) => (
+        <group
+          key={`bus-stop-${idx}`}
+          position={[stop.x, 0.08, stop.z]}
+          rotation={[0, -stop.angle + Math.PI / 2, 0]}
+        >
+          <mesh position={[0, 0.05, 0]} receiveShadow>
+            <boxGeometry args={[8.4, 0.1, 2.3]} />
+            <meshStandardMaterial color="#b8b0a0" roughness={0.82} metalness={0.04} />
+          </mesh>
+          <mesh position={[0, 2.75, 0]} castShadow receiveShadow>
+            <boxGeometry args={[8.8, 0.18, 2.9]} />
+            <meshStandardMaterial color={SHELTER_RED} roughness={0.48} metalness={0.16} />
+          </mesh>
+          <mesh position={[0, 1.5, -1.12]} castShadow receiveShadow>
+            <boxGeometry args={[7.8, 2.2, 0.12]} />
+            <meshStandardMaterial
+              color={GLASS_BLUE}
+              roughness={0.18}
+              metalness={0.04}
+              transparent
+              opacity={0.35}
+            />
+          </mesh>
+          <mesh position={[0, 0.62, 0.42]} castShadow receiveShadow>
+            <boxGeometry args={[6.4, 0.32, 0.7]} />
+            <meshStandardMaterial color="#303030" roughness={0.68} metalness={0.12} />
+          </mesh>
+          {[-3.6, 3.6].map((x) => (
+            <mesh key={x} position={[x, 1.35, 0]} castShadow>
+              <cylinderGeometry args={[0.07, 0.08, 2.7, 8]} />
+              <meshStandardMaterial color="#555555" roughness={0.48} metalness={0.55} />
+            </mesh>
+          ))}
+        </group>
+      ))}
+    </group>
+  );
+}
+
+function Bollards() {
+  const ref = useRef();
+  const bollards = useMemo(() => generateBollardPositions(), []);
+  const geo = useMemo(() => new THREE.CylinderGeometry(0.12, 0.16, 0.8, 8), []);
+  const count = bollards.length;
+
+  useEffect(() => {
+    const mesh = ref.current;
+    if (!mesh) return;
+
+    const dummy = new THREE.Object3D();
+    for (let i = 0; i < count; i++) {
+      dummy.position.set(bollards[i].x, 0.45, bollards[i].z);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(i, dummy.matrix);
+    }
+
+    mesh.instanceMatrix.needsUpdate = true;
+  }, [bollards, count]);
+
+  return (
+    <instancedMesh ref={ref} args={[geo, null, count]} castShadow receiveShadow>
+      <meshStandardMaterial color={BOLLARD_COLOR} roughness={0.62} metalness={0.42} />
+    </instancedMesh>
+  );
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   Traffic signal poles — at radial/circle intersections
+   ═══════════════════════════════════════════════════════════════ */
+function TrafficSignalPoles() {
+  const poleRef = useRef();
+  const poleGeo = useMemo(() => new THREE.CylinderGeometry(0.06, 0.08, 5, 8), []);
+
+  const positions = useMemo(() => {
+    const items = [];
+    const circleRadii = [
+      INNER_CIRCLE_RADIUS + INNER_ROAD_WIDTH / 2,
+      OUTER_CIRCLE_RADIUS + OUTER_ROAD_WIDTH / 2,
+    ];
+
+    for (let c = 0; c < circleRadii.length; c++) {
+      for (let i = 0; i < NUM_RADIAL_ROADS; i++) {
+        const angle = (i / NUM_RADIAL_ROADS) * Math.PI * 2;
+        const r = circleRadii[c];
+        items.push({
+          x: Math.cos(angle) * (r + 12),
+          z: Math.sin(angle) * (r + 12),
+        });
+      }
+    }
+    return items;
+  }, []);
+
+  const count = positions.length;
+
+  useEffect(() => {
+    const mesh = poleRef.current;
+    if (!mesh) return;
+    const dummy = new THREE.Object3D();
+
+    for (let i = 0; i < count; i++) {
+      dummy.position.set(positions[i].x, 2.5, positions[i].z);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(i, dummy.matrix);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+  }, [positions, count]);
+
+  return (
+    <instancedMesh ref={poleRef} args={[poleGeo, null, count]} castShadow>
+      <meshStandardMaterial color="#444444" roughness={0.5} metalness={0.6} />
+    </instancedMesh>
+  );
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   Simple signage — a few directional signs near key locations
+   ═══════════════════════════════════════════════════════════════ */
+function Signage() {
+  const signs = useMemo(() => {
+    const signLocations = [
+      { angle: 0, radius: INNER_CIRCLE_RADIUS - 5, label: 'A' },
+      { angle: Math.PI / 2, radius: INNER_CIRCLE_RADIUS - 5, label: 'B' },
+      { angle: Math.PI, radius: INNER_CIRCLE_RADIUS - 5, label: 'C' },
+      { angle: (3 * Math.PI) / 2, radius: INNER_CIRCLE_RADIUS - 5, label: 'D' },
+      { angle: Math.PI / 4, radius: OUTER_CIRCLE_RADIUS + OUTER_ROAD_WIDTH + 5, label: 'E' },
+      { angle: (5 * Math.PI) / 4, radius: OUTER_CIRCLE_RADIUS + OUTER_ROAD_WIDTH + 5, label: 'F' },
+    ];
+
+    return signLocations.map((s) => ({
+      ...s,
+      x: Math.cos(s.angle) * s.radius,
+      z: Math.sin(s.angle) * s.radius,
+    }));
+  }, []);
+
+  return (
+    <group name="signage">
+      {signs.map((s, i) => (
+        <group key={i} position={[s.x, 0, s.z]}>
+          {/* Sign pole */}
+          <mesh position={[0, 2, 0]}>
+            <cylinderGeometry args={[0.04, 0.05, 4, 6]} />
+            <meshStandardMaterial color="#666666" roughness={0.5} metalness={0.6} />
+          </mesh>
+          {/* Sign board */}
+          <mesh position={[0, 3.8, 0]} rotation={[0, s.angle, 0]}>
+            <boxGeometry args={[1.5, 0.8, 0.05]} />
+            <meshStandardMaterial color="#224488" roughness={0.5} metalness={0.2} />
+          </mesh>
+        </group>
+      ))}
+    </group>
+  );
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   Main StreetFurniture export
+   ═══════════════════════════════════════════════════════════════ */
+export default function StreetFurniture() {
+  return (
+    <group name="street-furniture">
+      <Streetlights />
+      <MetroEntrances />
+      <BusStops />
+      <Bollards />
+      <TrafficSignalPoles />
+      <Signage />
+    </group>
+  );
+}
+
+
+========== TrafficSignals.jsx ==========
+/* ═══════════════════════════════════════════════════════════════
+   TrafficSignals.jsx — 3D traffic signal rendering + state machine
+   16 signal groups at ring–radial intersections.
+   Exports signalStates array for use by Vehicles.jsx.
+   ═══════════════════════════════════════════════════════════════ */
+
+import React, { useRef, useMemo, useCallback } from 'react';
+import { useFrame } from '@react-three/fiber';
+import * as THREE from 'three';
+import {
+  SIGNAL_CYCLE,
+  NUM_RADIAL_ROADS,
+  INNER_CIRCLE_RADIUS,
+  MIDDLE_CIRCLE_RADIUS,
+  OUTER_CIRCLE_RADIUS,
+} from '../config/constants.js';
+import useStore from '../store/useStore.js';
+
+/* ── Signal state machine ──────────────────────────────────── */
+
+const CYCLE_TOTAL = SIGNAL_CYCLE.green + SIGNAL_CYCLE.yellow + SIGNAL_CYCLE.red; // 58s
+const NUM_SIGNAL_GROUPS = 16;     // 2 per radial (ring signal + radial signal)
+const GROUP_OFFSET = CYCLE_TOTAL / NUM_SIGNAL_GROUPS; // stagger offset
+
+/**
+ * Shared mutable signal state array.
+ * Exported so Vehicles.jsx can import and read it directly (no re-render).
+ */
+export const signalStates = new Array(NUM_SIGNAL_GROUPS);
+for (let i = 0; i < NUM_SIGNAL_GROUPS; i++) {
+  signalStates[i] = { state: 'green', group: i, phase: 0 };
+}
+
+// Internal accumulated time per group
+const _accTime = new Float64Array(NUM_SIGNAL_GROUPS);
+
+/** Determine signal state from cycle time */
+function stateFromTime(t) {
+  const cycleT = ((t % CYCLE_TOTAL) + CYCLE_TOTAL) % CYCLE_TOTAL;
+  if (cycleT < SIGNAL_CYCLE.green) return 'green';
+  if (cycleT < SIGNAL_CYCLE.green + SIGNAL_CYCLE.yellow) return 'yellow';
+  return 'red';
+}
+
+/* ── Signal positions (at intersections) ───────────────────── */
+
+const RADIAL_ANGLES = [];
+for (let i = 0; i < NUM_RADIAL_ROADS; i++) {
+  RADIAL_ANGLES.push((i * Math.PI * 2) / NUM_RADIAL_ROADS);
+}
+
+const RING_RADII = [INNER_CIRCLE_RADIUS, MIDDLE_CIRCLE_RADIUS];
+
+// Generate signal positions: 8 radials × 2 rings = 16
+function generateSignalPositions() {
+  const positions = [];
+  for (let i = 0; i < NUM_RADIAL_ROADS; i++) {
+    const angle = RADIAL_ANGLES[i];
+    for (const radius of RING_RADII) {
+      // Position signal slightly offset from intersection (at road edge)
+      const offset = 12; // meters from center of intersection
+      positions.push({
+        x: Math.cos(angle) * (radius + offset),
+        y: 0,
+        z: Math.sin(angle) * (radius + offset),
+        group: positions.length,
+      });
+    }
+  }
+  return positions;
+}
+
+const SIGNAL_POSITIONS = generateSignalPositions();
+
+/* ── Geometries & Materials (shared) ───────────────────────── */
+
+const POLE_RADIUS = 0.15;
+const POLE_HEIGHT = 6;
+const LIGHT_RADIUS = 0.4;
+const HOUSING_WIDTH = 1.2;
+const HOUSING_HEIGHT = 3.6;
+const HOUSING_DEPTH = 0.8;
+
+/* ── Component ─────────────────────────────────────────────── */
+
+function SignalHead({ position, groupIdx }) {
+  const redRef = useRef();
+  const yellowRef = useRef();
+  const greenRef = useRef();
+
+  // Store refs for frame updates
+  const refsRef = useRef({ red: null, yellow: null, green: null });
+
+  useFrame(() => {
+    const signal = signalStates[groupIdx];
+    if (!signal) return;
+
+    const r = refsRef.current;
+    if (redRef.current) r.red = redRef.current;
+    if (yellowRef.current) r.yellow = yellowRef.current;
+    if (greenRef.current) r.green = greenRef.current;
+
+    // Set emissive intensities
+    if (r.red) {
+      r.red.emissiveIntensity = signal.state === 'red' ? 3 : 0.1;
+    }
+    if (r.yellow) {
+      r.yellow.emissiveIntensity = signal.state === 'yellow' ? 3 : 0.1;
+    }
+    if (r.green) {
+      r.green.emissiveIntensity = signal.state === 'green' ? 3 : 0.1;
+    }
+  });
+
+  const px = position.x;
+  const pz = position.z;
+
+  return (
+    <group position={[px, 0, pz]}>
+      {/* Pole */}
+      <mesh position={[0, POLE_HEIGHT / 2, 0]}>
+        <cylinderGeometry args={[POLE_RADIUS, POLE_RADIUS, POLE_HEIGHT, 6]} />
+        <meshStandardMaterial color="#555555" metalness={0.6} roughness={0.4} />
+      </mesh>
+
+      {/* Housing box */}
+      <mesh position={[0, POLE_HEIGHT + HOUSING_HEIGHT / 2, 0]}>
+        <boxGeometry args={[HOUSING_WIDTH, HOUSING_HEIGHT, HOUSING_DEPTH]} />
+        <meshStandardMaterial color="#222222" metalness={0.3} roughness={0.6} />
+      </mesh>
+
+      {/* Red light (top) */}
+      <mesh position={[0, POLE_HEIGHT + HOUSING_HEIGHT - 0.6, HOUSING_DEPTH / 2 + 0.05]}>
+        <sphereGeometry args={[LIGHT_RADIUS, 8, 8]} />
+        <meshStandardMaterial
+          ref={redRef}
+          color="#ff0000"
+          emissive="#ff0000"
+          emissiveIntensity={0.1}
+        />
+      </mesh>
+
+      {/* Yellow light (middle) */}
+      <mesh position={[0, POLE_HEIGHT + HOUSING_HEIGHT / 2, HOUSING_DEPTH / 2 + 0.05]}>
+        <sphereGeometry args={[LIGHT_RADIUS, 8, 8]} />
+        <meshStandardMaterial
+          ref={yellowRef}
+          color="#ffaa00"
+          emissive="#ffaa00"
+          emissiveIntensity={0.1}
+        />
+      </mesh>
+
+      {/* Green light (bottom) */}
+      <mesh position={[0, POLE_HEIGHT + 0.6, HOUSING_DEPTH / 2 + 0.05]}>
+        <sphereGeometry args={[LIGHT_RADIUS, 8, 8]} />
+        <meshStandardMaterial
+          ref={greenRef}
+          color="#00ff00"
+          emissive="#00ff00"
+          emissiveIntensity={0.1}
+        />
+      </mesh>
+    </group>
+  );
+}
+
+const MemoizedSignalHead = React.memo(SignalHead);
+
+export default function TrafficSignals() {
+  const simSpeed = useStore((s) => s.simSpeed);
+  const simSpeedRef = useRef(simSpeed);
+
+  // Keep simSpeed ref current without re-rendering
+  useFrame(() => {
+    simSpeedRef.current = useStore.getState().simSpeed;
+  });
+
+  // Advance all signal timers
+  useFrame((_, delta) => {
+    const speed = simSpeedRef.current;
+    const dt = Math.min(delta, 0.1) * speed;
+
+    for (let i = 0; i < NUM_SIGNAL_GROUPS; i++) {
+      _accTime[i] += dt;
+      // Apply stagger offset
+      const effectiveTime = _accTime[i] + i * GROUP_OFFSET;
+      signalStates[i].state = stateFromTime(effectiveTime);
+      signalStates[i].phase = effectiveTime % CYCLE_TOTAL;
+    }
+  });
+
+  return (
+    <group name="traffic-signals">
+      {SIGNAL_POSITIONS.map((pos, idx) => (
+        <MemoizedSignalHead
+          key={idx}
+          position={pos}
+          groupIdx={pos.group}
+        />
+      ))}
+    </group>
+  );
+}
+
+
+========== Trees.jsx ==========
+/* ═══════════════════════════════════════════════════════════════
+   Trees.jsx — GLB instanced trees scattered around CP
+   ═══════════════════════════════════════════════════════════════ */
+
+import React, { useEffect, useMemo, useRef } from 'react';
+import { useGLTF } from '@react-three/drei';
+import * as THREE from 'three';
+import {
+  CENTRAL_PARK_RADIUS,
+  INNER_CIRCLE_RADIUS,
+  INNER_ROAD_WIDTH,
+  MIDDLE_CIRCLE_RADIUS,
+  MIDDLE_ROAD_WIDTH,
+  OUTER_CIRCLE_RADIUS,
+  OUTER_ROAD_WIDTH,
+} from '../config/constants';
+
+const TREE_MODEL_URL = '/models/low_poly_forest_tree_pack.glb';
+const TREE_GROUND_Y = 0.05;
+const TARGET_TREE_HEIGHT = 9;
+
+const _dummy = new THREE.Object3D();
+const _box = new THREE.Box3();
+const _size = new THREE.Vector3();
+const _center = new THREE.Vector3();
+
+/* Deterministic pseudo-random number generator */
+function createRng(seed) {
+  return function () {
+    let t = (seed += 0x6d2b79f5);
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function randomTreeScale(rng) {
+  return 0.85 + rng() * 0.4;
+}
+
+/* Generate tree positions in appropriate locations */
+function generateTreePositions(rng) {
+  const positions = [];
+
+  // ── Ring inside Central Park edge (≈40 trees) ──
+  const parkEdgeR = CENTRAL_PARK_RADIUS - 12;
+  for (let i = 0; i < 40; i++) {
+    const angle = rng() * Math.PI * 2;
+    const r = parkEdgeR - rng() * 20;
+    positions.push({
+      x: Math.cos(angle) * r,
+      z: Math.sin(angle) * r,
+      scale: randomTreeScale(rng),
+      rotY: rng() * Math.PI * 2,
+    });
+  }
+
+  // ── Central park interior scattered (≈25 trees) ──
+  for (let i = 0; i < 25; i++) {
+    const angle = rng() * Math.PI * 2;
+    const r = 20 + rng() * (parkEdgeR - 30);
+    positions.push({
+      x: Math.cos(angle) * r,
+      z: Math.sin(angle) * r,
+      scale: randomTreeScale(rng),
+      rotY: rng() * Math.PI * 2,
+    });
+  }
+
+  // ── Inner circle median / sidewalk trees (≈35) ──
+  const innerMedianR = INNER_CIRCLE_RADIUS + INNER_ROAD_WIDTH + 3;
+  for (let i = 0; i < 35; i++) {
+    const angle = rng() * Math.PI * 2;
+    const r = innerMedianR + (rng() - 0.5) * 4;
+    positions.push({
+      x: Math.cos(angle) * r,
+      z: Math.sin(angle) * r,
+      scale: randomTreeScale(rng),
+      rotY: rng() * Math.PI * 2,
+    });
+  }
+
+  // ── Middle circle median trees (≈30) ──
+  const middleMedianR = MIDDLE_CIRCLE_RADIUS + MIDDLE_ROAD_WIDTH + 3;
+  for (let i = 0; i < 30; i++) {
+    const angle = rng() * Math.PI * 2;
+    const r = middleMedianR + (rng() - 0.5) * 4;
+    positions.push({
+      x: Math.cos(angle) * r,
+      z: Math.sin(angle) * r,
+      scale: randomTreeScale(rng),
+      rotY: rng() * Math.PI * 2,
+    });
+  }
+
+  // ── Outer circle median trees (≈35) ──
+  const outerMedianR = OUTER_CIRCLE_RADIUS + OUTER_ROAD_WIDTH + 5;
+  for (let i = 0; i < 35; i++) {
+    const angle = rng() * Math.PI * 2;
+    const r = outerMedianR + (rng() - 0.5) * 5;
+    positions.push({
+      x: Math.cos(angle) * r,
+      z: Math.sin(angle) * r,
+      scale: randomTreeScale(rng),
+      rotY: rng() * Math.PI * 2,
+    });
+  }
+
+  // ── Clusters near buildings (≈35) ──
+  for (let i = 0; i < 35; i++) {
+    const angle = rng() * Math.PI * 2;
+    const zone = rng();
+    const r = zone < 0.5
+      ? 253 + rng() * 7
+      : 370 + rng() * 15;
+
+    positions.push({
+      x: Math.cos(angle) * r,
+      z: Math.sin(angle) * r,
+      scale: randomTreeScale(rng),
+      rotY: rng() * Math.PI * 2,
+    });
+  }
+
+  return positions;
+}
+
+function findTreeSourceNodes(scene) {
+  scene.updateWorldMatrix(true, true);
+
+  const branchNodes = [];
+  const trunkNodes = [];
+
+  scene.traverse((child) => {
+    const name = child.name.toLowerCase();
+    if (!child.children?.length && !child.isMesh) return;
+
+    if (name.includes('tree_branches_01') && !name.includes('background')) {
+      branchNodes.push(child);
+    }
+
+    if (name.includes('tree_trunk_01') && !name.includes('background')) {
+      trunkNodes.push(child);
+    }
+  });
+
+  const branchNode = branchNodes
+    .sort((a, b) => Math.abs(getObjectCenterX(a) + 24.1) - Math.abs(getObjectCenterX(b) + 24.1))[0];
+  const trunkNode = trunkNodes
+    .sort((a, b) => Math.abs(getObjectCenterX(a) + 24.1) - Math.abs(getObjectCenterX(b) + 24.1))[0];
+
+  if (!branchNode || !trunkNode) {
+    throw new Error(`Could not find tree branch/trunk nodes in ${TREE_MODEL_URL}`);
+  }
+
+  return [branchNode, trunkNode];
+}
+
+function getObjectCenterX(object) {
+  _box.setFromObject(object);
+  _box.getCenter(_center);
+  return _center.x;
+}
+
+function makeMaterial(sourceMaterial, role) {
+  const material = sourceMaterial?.isMaterial
+    ? sourceMaterial.clone()
+    : new THREE.MeshStandardMaterial({
+      color: role === 'trunk' ? '#6b4226' : '#3a7a3a',
+      roughness: 0.85,
+      metalness: 0.02,
+    });
+
+  if (material.map) {
+    material.map.colorSpace = THREE.SRGBColorSpace;
+  }
+
+  material.roughness = material.roughness ?? 0.85;
+  material.metalness = material.metalness ?? 0.02;
+  material.needsUpdate = true;
+  return material;
+}
+
+function buildTreeModel(scene) {
+  const sourceNodes = findTreeSourceNodes(scene);
+  const sourceBox = new THREE.Box3();
+
+  for (const node of sourceNodes) {
+    sourceBox.union(new THREE.Box3().setFromObject(node));
+  }
+
+  sourceBox.getSize(_size);
+  sourceBox.getCenter(_center);
+
+  const normalizeMatrix = new THREE.Matrix4().makeTranslation(
+    -_center.x,
+    -sourceBox.min.y,
+    -_center.z,
+  );
+
+  const parts = [];
+  for (const sourceNode of sourceNodes) {
+    const role = sourceNode.name.toLowerCase().includes('trunk') ? 'trunk' : 'branches';
+
+    sourceNode.traverse((child) => {
+      if (!child.isMesh || !child.geometry) return;
+
+      child.castShadow = true;
+      child.receiveShadow = true;
+
+      const geometry = child.geometry.clone();
+      geometry.applyMatrix4(child.matrixWorld);
+      geometry.applyMatrix4(normalizeMatrix);
+      geometry.computeBoundingBox();
+      geometry.computeBoundingSphere();
+
+      parts.push({
+        role,
+        geometry,
+        material: makeMaterial(Array.isArray(child.material) ? child.material[0] : child.material, role),
+      });
+    });
+  }
+
+  return {
+    parts,
+    baseScale: TARGET_TREE_HEIGHT / Math.max(_size.y, 0.001),
+  };
+}
+
+export default function Trees() {
+  const { scene } = useGLTF(TREE_MODEL_URL);
+  const treeModel = useMemo(() => buildTreeModel(scene), [scene]);
+  const instancedRefs = useRef([]);
+
+  const treeData = useMemo(() => {
+    const rng = createRng(777);
+    return generateTreePositions(rng);
+  }, []);
+
+  const count = treeData.length;
+
+  if (instancedRefs.current.length !== treeModel.parts.length) {
+    instancedRefs.current = new Array(treeModel.parts.length).fill(null);
+  }
+
+  useEffect(() => {
+    for (const mesh of instancedRefs.current) {
+      if (!mesh) continue;
+
+      mesh.instanceMatrix.setUsage(THREE.StaticDrawUsage);
+
+      for (let i = 0; i < count; i++) {
+        const t = treeData[i];
+        const s = treeModel.baseScale * t.scale;
+
+        _dummy.position.set(t.x, TREE_GROUND_Y, t.z);
+        _dummy.rotation.set(0, t.rotY, 0);
+        _dummy.scale.setScalar(s);
+        _dummy.updateMatrix();
+        mesh.setMatrixAt(i, _dummy.matrix);
+      }
+
+      mesh.instanceMatrix.needsUpdate = true;
+    }
+  }, [count, treeData, treeModel]);
+
+  return (
+    <group name="trees">
+      {treeModel.parts.map((part, idx) => (
+        <instancedMesh
+          key={`${part.role}-${idx}`}
+          ref={(el) => { instancedRefs.current[idx] = el; }}
+          args={[part.geometry, part.material, count]}
+          castShadow
+          receiveShadow
+        />
+      ))}
+    </group>
+  );
+}
+
+useGLTF.preload(TREE_MODEL_URL);
+
+
+========== Vehicles.jsx ==========
+import React, { useEffect, useMemo, useRef } from 'react';
+import { useFrame } from '@react-three/fiber';
+import { useGLTF } from '@react-three/drei';
+import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import {
+  VEHICLE_COUNTS,
+  VEHICLE_COLORS,
+} from '../config/constants.js';
+import useStore from '../store/useStore.js';
+import { generateRoadSplines } from '../utils/roadSplines.js';
+import { initVehicles, updateVehicles, TOTAL_VEHICLES } from '../utils/trafficSim.js';
+import { computeEmissions } from '../utils/co2Model.js';
+import { signalStates } from '../scene/TrafficSignals.jsx';
+
+const VEHICLE_MODEL_URL = '/models/generic_passenger_car_pack.glb';
+const VEHICLE_VARIANT = 'sedan';
+const ROAD_CONTACT_Y = 0.045;
+const STATS_INTERVAL = 0.5;
+
+const VEHICLE_TARGET_LENGTH = {
+  car: 4.2,
+  auto: 3.2,
+  bus: 5.6,
+  bike: 2.1,
+};
+
+const _mat4 = new THREE.Matrix4();
+const _pos = new THREE.Vector3();
+const _renderPos = new THREE.Vector3();
+const _tan = new THREE.Vector3();
+const _flatTan = new THREE.Vector3();
+const _quat = new THREE.Quaternion();
+const _headlightQuat = new THREE.Quaternion();
+const _euler = new THREE.Euler();
+const _scale = new THREE.Vector3();
+const _headlightScale = new THREE.Vector3();
+const _color = new THREE.Color();
+const _headlightPos = new THREE.Vector3();
+
+let _lastStatsUpdate = 0;
+
+function createHeadlightGeometry() {
+  return new THREE.PlaneGeometry(1, 1);
+}
+
+function normalizeName(name = '') {
+  return name.toLowerCase().replace(/[\s_-]+/g, '');
+}
+
+function getSourceRoot(scene) {
+  return scene.getObjectByName('RootNode') || scene;
+}
+
+function getWorldBox(object) {
+  return new THREE.Box3().setFromObject(object);
+}
+
+function unionObjectBoxes(objects) {
+  const box = new THREE.Box3();
+  for (const object of objects) {
+    box.union(getWorldBox(object));
+  }
+  return box;
+}
+
+function inferRole(meshName, parentName) {
+  const name = normalizeName(`${parentName} ${meshName}`);
+  if (name.includes('glass')) return 'glass';
+  if (name.includes('optic') || name.includes('light')) return 'optic';
+  if (name.includes('wheel')) return 'wheel';
+  return 'body';
+}
+
+function findVehicleNodes(scene, variant) {
+  scene.updateWorldMatrix(true, true);
+
+  const root = getSourceRoot(scene);
+  const variantKey = normalizeName(variant);
+  const children = root.children.length ? root.children : scene.children;
+
+  const bodyCandidates = children.filter((child) => {
+    const name = normalizeName(child.name);
+    return name.includes('body') && name.includes(variantKey);
+  });
+
+  const bodyNode = bodyCandidates[0] || children
+    .filter((child) => normalizeName(child.name).includes('body'))
+    .sort((a, b) => {
+      const aSize = getWorldBox(a).getSize(new THREE.Vector3());
+      const bSize = getWorldBox(b).getSize(new THREE.Vector3());
+      return (bSize.x * bSize.y * bSize.z) - (aSize.x * aSize.y * aSize.z);
+    })[0];
+
+  if (!bodyNode) {
+    throw new Error(`No vehicle body found in ${VEHICLE_MODEL_URL}`);
+  }
+
+  const bodyBox = getWorldBox(bodyNode);
+  const bodySize = bodyBox.getSize(new THREE.Vector3());
+  const wheelMargin = Math.max(0.45, Math.min(bodySize.x, bodySize.z) * 0.25);
+
+  const wheelNodes = children.filter((child) => {
+    const name = normalizeName(child.name);
+    if (!name.includes('wheel')) return false;
+
+    const wheelBox = getWorldBox(child);
+    const center = wheelBox.getCenter(new THREE.Vector3());
+
+    return center.x >= bodyBox.min.x - wheelMargin &&
+      center.x <= bodyBox.max.x + wheelMargin &&
+      center.z >= bodyBox.min.z - wheelMargin &&
+      center.z <= bodyBox.max.z + wheelMargin;
+  });
+
+  return [bodyNode, ...wheelNodes];
+}
+
+function determineForwardYaw(bodyNode, sourceBox) {
+  const sourceSize = sourceBox.getSize(new THREE.Vector3());
+  const lengthAxis = sourceSize.z >= sourceSize.x ? 'z' : 'x';
+  const axisComponent = lengthAxis === 'z' ? 'z' : 'x';
+
+  let forwardSign = 1;
+  const glassNode = [];
+  bodyNode.traverse((child) => {
+    if (normalizeName(child.name).includes('glass')) {
+      glassNode.push(child);
+    }
+  });
+
+  if (glassNode.length > 0) {
+    const bodyCenter = getWorldBox(bodyNode).getCenter(new THREE.Vector3());
+    const glassCenter = unionObjectBoxes(glassNode).getCenter(new THREE.Vector3());
+    const cabinOffset = glassCenter[axisComponent] - bodyCenter[axisComponent];
+
+    if (Math.abs(cabinOffset) > 0.001) {
+      forwardSign = cabinOffset > 0 ? -1 : 1;
+    }
+  }
+
+  if (lengthAxis === 'x') {
+    return forwardSign > 0 ? Math.PI / 2 : -Math.PI / 2;
+  }
+
+  return forwardSign > 0 ? 0 : Math.PI;
+}
+
+function makeMaterial(sourceMaterial, role) {
+  const material = sourceMaterial?.isMaterial
+    ? sourceMaterial.clone()
+    : new THREE.MeshStandardMaterial({
+      color: role === 'wheel' ? '#1b1b1b' : '#ffffff',
+      roughness: 0.62,
+      metalness: role === 'body' ? 0.18 : 0.04,
+    });
+
+  if (role === 'glass') {
+    material.transparent = true;
+    material.depthWrite = false;
+    material.opacity = Math.min(material.opacity ?? 0.65, 0.72);
+  }
+
+  material.needsUpdate = true;
+  return material;
+}
+
+function collectRawParts(sourceNodes, normalizeMatrix) {
+  const rawParts = [];
+
+  for (const sourceNode of sourceNodes) {
+    sourceNode.traverse((child) => {
+      if (!child.isMesh || !child.geometry) return;
+
+      child.castShadow = true;
+      child.receiveShadow = true;
+
+      const role = inferRole(child.name, sourceNode.name);
+      const geometry = child.geometry.clone();
+      geometry.applyMatrix4(child.matrixWorld);
+      geometry.applyMatrix4(normalizeMatrix);
+      geometry.computeBoundingBox();
+      geometry.computeBoundingSphere();
+
+      rawParts.push({
+        role,
+        geometry,
+        material: makeMaterial(Array.isArray(child.material) ? child.material[0] : child.material, role),
+      });
+    });
+  }
+
+  return rawParts;
+}
+
+function mergeRawParts(rawParts) {
+  const groups = new Map();
+
+  for (const part of rawParts) {
+    const key = `${part.role}:${part.material.name || part.material.uuid}`;
+    if (!groups.has(key)) {
+      groups.set(key, {
+        role: part.role,
+        material: part.material,
+        geometries: [],
+      });
+    }
+    groups.get(key).geometries.push(part.geometry);
+  }
+
+  return Array.from(groups.values()).flatMap((group, index) => {
+    const geometry = group.geometries.length === 1
+      ? group.geometries[0]
+      : mergeGeometries(group.geometries, false);
+
+    if (!geometry) {
+      return group.geometries.map((fallbackGeometry, fallbackIndex) => ({
+        key: `${index}-${fallbackIndex}`,
+        role: group.role,
+        geometry: fallbackGeometry,
+        material: group.material,
+      }));
+    }
+
+    geometry.computeBoundingBox();
+    geometry.computeBoundingSphere();
+
+    for (const unusedGeometry of group.geometries) {
+      if (unusedGeometry !== geometry) unusedGeometry.dispose();
+    }
+
+    return [{
+      key: `${index}`,
+      role: group.role,
+      geometry,
+      material: group.material,
+    }];
+  });
+}
+
+function buildVehicleModel(scene) {
+  const sourceNodes = findVehicleNodes(scene, VEHICLE_VARIANT);
+  const bodyNode = sourceNodes[0];
+  const sourceBox = unionObjectBoxes(sourceNodes);
+  const sourceSize = sourceBox.getSize(new THREE.Vector3());
+  const sourceCenter = sourceBox.getCenter(new THREE.Vector3());
+
+  const normalizeMatrix = new THREE.Matrix4().makeTranslation(
+    -sourceCenter.x,
+    -sourceBox.min.y,
+    -sourceCenter.z,
+  );
+
+  const rawParts = collectRawParts(sourceNodes, normalizeMatrix);
+  const parts = mergeRawParts(rawParts);
+  const length = Math.max(sourceSize.x, sourceSize.z);
+  const height = sourceSize.y;
+
+  return {
+    parts,
+    length,
+    height,
+    forwardYaw: determineForwardYaw(bodyNode, sourceBox),
+  };
+}
+
+function VehicleFleet({ type, model, vehicles, splines, count, headlightGeo }) {
+  const instancedRefs = useRef([]);
+  const headlightRef = useRef();
+  const nightMode = useStore((s) => s.nightMode);
+
+  const targetLength = VEHICLE_TARGET_LENGTH[type] ?? VEHICLE_TARGET_LENGTH.car;
+  const modelScale = targetLength / model.length;
+  const modelHeight = model.height * modelScale;
+  const headlightOffset = targetLength * 0.46;
+  const headlightHeight = Math.max(0.28, modelHeight * 0.34);
+
+  if (instancedRefs.current.length !== model.parts.length) {
+    instancedRefs.current = new Array(model.parts.length).fill(null);
+  }
+
+  useEffect(() => {
+    for (const mesh of instancedRefs.current) {
+      if (mesh) {
+        mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      }
+    }
+
+    if (headlightRef.current) {
+      headlightRef.current.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    }
+  }, [model.parts]);
+
+  useEffect(() => {
+    const palette = VEHICLE_COLORS[type];
+    if (!palette) return;
+
+    for (let partIndex = 0; partIndex < model.parts.length; partIndex++) {
+      if (model.parts[partIndex].role !== 'body') continue;
+
+      const bodyMesh = instancedRefs.current[partIndex];
+      if (!bodyMesh) continue;
+
+      for (let i = 0; i < count; i++) {
+        const cIdx = Math.abs(vehicles[i]?.colorIdx ?? 0) % palette.length;
+        _color.set(palette[cIdx]);
+        bodyMesh.setColorAt(i, _color);
+      }
+
+      if (bodyMesh.instanceColor) {
+        bodyMesh.instanceColor.needsUpdate = true;
+      }
+    }
+  }, [count, model.parts, type, vehicles]);
+
+  useEffect(() => {
+    const mesh = headlightRef.current;
+    if (!mesh) return;
+
+    _color.set('#ffffcc');
+    for (let i = 0; i < count; i++) {
+      mesh.setColorAt(i, _color);
+    }
+
+    if (mesh.instanceColor) {
+      mesh.instanceColor.needsUpdate = true;
+    }
+  }, [count]);
+
+  useFrame(() => {
+    const storeState = useStore.getState();
+    const followingVehicle = storeState.followingVehicle;
+    const showHeadlights = nightMode && headlightRef.current &&
+      (type === 'car' || type === 'bus');
+
+    for (let i = 0; i < count; i++) {
+      const v = vehicles[i];
+      const spline = splines[v.splineIdx];
+      if (!spline) continue;
+
+      const clampedT = Math.max(0, Math.min(1, v.t));
+      spline.curve.getPointAt(clampedT, _pos);
+      spline.curve.getTangentAt(clampedT, _tan);
+
+      _flatTan.set(_tan.x, 0, _tan.z);
+      if (_flatTan.lengthSq() < 0.000001) {
+        _flatTan.set(0, 0, 1);
+      } else {
+        _flatTan.normalize();
+      }
+
+      const targetYaw = Math.atan2(_flatTan.x, _flatTan.z);
+      _euler.set(0, targetYaw - model.forwardYaw, 0);
+      _quat.setFromEuler(_euler);
+
+      _renderPos.set(_pos.x, ROAD_CONTACT_Y, _pos.z);
+      _scale.set(modelScale, modelScale, modelScale);
+      _mat4.compose(_renderPos, _quat, _scale);
+
+      for (let j = 0; j < model.parts.length; j++) {
+        const imesh = instancedRefs.current[j];
+        if (imesh) {
+          imesh.setMatrixAt(i, _mat4);
+        }
+      }
+
+      if (followingVehicle && followingVehicle.type === type && followingVehicle.index === i) {
+        const trackedPos = storeState.trackedPos;
+        const trackedTan = storeState.trackedTan;
+        trackedPos.x = _pos.x;
+        trackedPos.y = ROAD_CONTACT_Y + modelHeight * 0.5;
+        trackedPos.z = _pos.z;
+        trackedTan.x = _flatTan.x;
+        trackedTan.y = 0;
+        trackedTan.z = _flatTan.z;
+      }
+
+      if (showHeadlights) {
+        _headlightPos.copy(_renderPos).addScaledVector(_flatTan, headlightOffset);
+        _headlightPos.y += headlightHeight;
+        _euler.set(0, targetYaw, 0);
+        _headlightQuat.setFromEuler(_euler);
+        _headlightScale.set(targetLength * 0.18, Math.max(0.22, modelHeight * 0.14), 1);
+        _mat4.compose(_headlightPos, _headlightQuat, _headlightScale);
+        headlightRef.current.setMatrixAt(i, _mat4);
+      }
+    }
+
+    for (const imesh of instancedRefs.current) {
+      if (imesh) {
+        imesh.instanceMatrix.needsUpdate = true;
+      }
+    }
+
+    if (showHeadlights && headlightRef.current) {
+      headlightRef.current.instanceMatrix.needsUpdate = true;
+    }
+  });
+
+  const headlightMaterial = useMemo(() => new THREE.MeshStandardMaterial({
+    color: '#ffffcc',
+    emissive: '#ffffaa',
+    emissiveIntensity: 5,
+    transparent: true,
+    opacity: 0.9,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  }), []);
+
+  return (
+    <group>
+      {model.parts.map((part, idx) => (
+        <instancedMesh
+          key={`${part.key}-${part.role}`}
+          ref={(el) => { instancedRefs.current[idx] = el; }}
+          args={[part.geometry, part.material, count]}
+          castShadow
+          receiveShadow
+          frustumCulled={false}
+          onClick={(e) => {
+            e.stopPropagation();
+            useStore.getState().setFollowingVehicle({ type, index: e.instanceId });
+          }}
+          onPointerOver={(e) => {
+            e.stopPropagation();
+            document.body.style.cursor = 'crosshair';
+          }}
+          onPointerOut={() => {
+            document.body.style.cursor = 'auto';
+          }}
+        />
+      ))}
+
+      {(type === 'car' || type === 'bus') && (
+        <instancedMesh
+          ref={headlightRef}
+          args={[headlightGeo, headlightMaterial, count]}
+          frustumCulled={false}
+          visible={nightMode}
+        />
+      )}
+    </group>
+  );
+}
+
+export default function Vehicles() {
+  const setSimStats = useStore((s) => s.setSimStats);
+  const { scene } = useGLTF(VEHICLE_MODEL_URL);
+  const vehicleModel = useMemo(() => buildVehicleModel(scene), [scene]);
+
+  const splines = useMemo(() => generateRoadSplines(), []);
+  const allVehicles = useMemo(() => initVehicles(splines), [splines]);
+
+  const vehiclesByType = useMemo(() => {
+    const byType = { car: [], auto: [], bus: [], bike: [] };
+    for (const v of allVehicles) {
+      byType[v.type].push(v);
+    }
+    return byType;
+  }, [allVehicles]);
+
+  const headlightGeo = useMemo(() => createHeadlightGeometry(), []);
+
+  useFrame((_, delta) => {
+    const state = useStore.getState();
+    const simSpeed = state.simSpeed;
+    const congestionFactor = state.getCongestionFactor();
+
+    const stats = updateVehicles(
+      allVehicles,
+      splines,
+      signalStates,
+      delta,
+      congestionFactor,
+      simSpeed,
+    );
+
+    _lastStatsUpdate += delta;
+    if (_lastStatsUpdate >= STATS_INTERVAL) {
+      _lastStatsUpdate = 0;
+
+      const emissions = computeEmissions(stats.idlingCount, stats.idlingByType);
+      const flowRatio = stats.passingCount / Math.max(1, TOTAL_VEHICLES);
+      const networkHealth = Math.round(flowRatio * 100);
+
+      state.setSimStats({
+        networkHealth,
+        avgFlow: Math.round(flowRatio * 850),
+        avgDelay: Math.round((1 - flowRatio) * 45),
+        co2: emissions.co2KgHr,
+        fuel: emissions.fuelLHr,
+        idlingCount: stats.idlingCount,
+        totalVehicles: TOTAL_VEHICLES,
+      });
+    }
+  });
+
+  return (
+    <group name="vehicles">
+      <VehicleFleet
+        type="car"
+        model={vehicleModel}
+        vehicles={vehiclesByType.car}
+        splines={splines}
+        count={VEHICLE_COUNTS.car}
+        headlightGeo={headlightGeo}
+      />
+      <VehicleFleet
+        type="auto"
+        model={vehicleModel}
+        vehicles={vehiclesByType.auto}
+        splines={splines}
+        count={VEHICLE_COUNTS.auto}
+        headlightGeo={headlightGeo}
+      />
+      <VehicleFleet
+        type="bus"
+        model={vehicleModel}
+        vehicles={vehiclesByType.bus}
+        splines={splines}
+        count={VEHICLE_COUNTS.bus}
+        headlightGeo={headlightGeo}
+      />
+      <VehicleFleet
+        type="bike"
+        model={vehicleModel}
+        vehicles={vehiclesByType.bike}
+        splines={splines}
+        count={VEHICLE_COUNTS.bike}
+        headlightGeo={headlightGeo}
+      />
+    </group>
+  );
+}
+
+useGLTF.preload(VEHICLE_MODEL_URL);
+
+
+========== src\config\constants.js ==========
+/* ═══════════════════════════════════════════════════════════════
+   TWINCITY — Tunable Constants
+   Change these to adjust the look & feel without touching logic.
+   ═══════════════════════════════════════════════════════════════ */
+
+// ── Post-Processing ──
+export const BLOOM_INTENSITY = 0.45;
+export const BLOOM_THRESHOLD = 0.82;
+export const BLOOM_RADIUS = 0.65;
+export const SSAO_RADIUS = 5;
+export const SSAO_INTENSITY = 2.5;
+export const DOF_FOCUS_DISTANCE = 0.015;
+export const DOF_FOCAL_LENGTH = 0.02;
+export const DOF_BOKEH_SCALE = 1.2;
+export const VIGNETTE_OFFSET = 0.3;
+export const VIGNETTE_DARKNESS = 0.55;
+
+// ── Sun / Lighting ──
+export const SUN_AZIMUTH = 220;        // degrees — golden-hour angle
+export const SUN_ELEVATION = 15;       // degrees above horizon
+export const SUN_INTENSITY = 2.2;
+export const HEMI_SKY_COLOR = '#87ceeb';
+export const HEMI_GROUND_COLOR = '#b97a20';
+export const HEMI_INTENSITY = 0.6;
+
+// ── Fog ──
+export const FOG_COLOR_DAY = '#c8b090';
+export const FOG_NEAR_DAY = 200;
+export const FOG_FAR_DAY = 900;
+export const FOG_COLOR_NIGHT = '#0a0a18';
+export const FOG_NEAR_NIGHT = 80;
+export const FOG_FAR_NIGHT = 500;
+export const FOG_COLOR_RAIN = '#8a8a8a';
+export const FOG_NEAR_RAIN = 60;
+export const FOG_FAR_RAIN = 400;
+
+// ── Connaught Place Geometry ──
+export const CP_CENTER = [0, 0, 0];
+export const CENTRAL_PARK_RADIUS = 150;
+export const INNER_CIRCLE_RADIUS = 190;
+export const MIDDLE_CIRCLE_RADIUS = 260;
+export const OUTER_CIRCLE_RADIUS = 370;
+export const INNER_ROAD_WIDTH = 18;
+export const MIDDLE_ROAD_WIDTH = 12;
+export const OUTER_ROAD_WIDTH = 22;
+export const RADIAL_ROAD_WIDTH = 18;
+export const NUM_RADIAL_ROADS = 8;
+export const RADIAL_ROAD_LENGTH = 250; // extends beyond outer circle
+export const BUILDING_HEIGHT = 10;     // 2 storeys ~10m
+export const COLONNADE_HEIGHT = 4;     // ground-floor arcade
+export const COLUMN_RADIUS = 0.25;
+export const COLUMN_SPACING = 2;       // meters apart
+
+// ── Junction / TomTom ──
+export const JUNCTION_LAT = 28.6315;
+export const JUNCTION_LNG = 77.2167;
+export const FETCH_INTERVAL_MS = 60000;
+export const TOMTOM_ZOOM = 18;
+
+// ── Vehicle Counts (target: ~1,230 total for 60fps) ──
+export const VEHICLE_COUNTS = {
+  car: 600,
+  auto: 250,
+  bus: 80,
+  bike: 300,
+};
+
+// ── Vehicle Colors ──
+export const VEHICLE_COLORS = {
+  car: ['#e8e8e8', '#c0c0c0', '#8a8a8a', '#2a2a2a', '#cc3333', '#3355aa', '#f0f0f0', '#444444'],
+  auto: ['#e8b400', '#d4a800', '#2a8a2a', '#33aa33'],
+  bus: ['#cc3333', '#bb2222', '#336633', '#2a7a2a', '#dd4444'],
+  bike: ['#1a1a1a', '#333333', '#555555', '#222222', '#cc2222'],
+};
+
+// ── Simulation ──
+export const BASE_SPEEDS = {    // km/h (will be scaled by congestion factor)
+  car: 35,
+  auto: 28,
+  bus: 22,
+  bike: 30,
+};
+export const SIGNAL_CYCLE = {
+  green: 25,   // seconds
+  yellow: 3,
+  red: 30,
+};
+export const STOPPING_DISTANCE = 35;  // meters before signal
+export const FOLLOWING_DISTANCE = 6;  // meters between vehicles
+
+// ── Camera ──
+export const CAMERA_INITIAL_POSITION = [280, 100, 280];
+export const CAMERA_LOOK_AT = [0, 0, 0];
+export const CINEMATIC_ORBIT_SPEED = 0.3; // degrees per second
+export const CAMERA_MIN_POLAR = Math.PI * 0.15;
+export const CAMERA_MAX_POLAR = Math.PI * 0.48;
+export const CAMERA_MIN_DISTANCE = 80;
+export const CAMERA_MAX_DISTANCE = 800;
+
+
+========== src\App.css ==========
+/* ═══════════════════════════════════════════════════════════════
+   TWINCITY — App.css
+   Dark glassmorphic HUD overlay styling for Connaught Place twin
+   ═══════════════════════════════════════════════════════════════ */
+
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
+
+/* ── Root Container ── */
+.app-container {
+  width: 100vw;
+  height: 100vh;
+  position: relative;
+  overflow: hidden;
+  background: #050510;
+}
+
+.canvas-container {
+  position: absolute;
+  inset: 0;
+}
+
+/* ── HUD Overlay ── */
+.hud-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 10;
+  font-family: 'Inter', sans-serif;
+}
+
+/* ── Glassmorphic Base ── */
+.glass {
+  background: rgba(10, 10, 20, 0.8);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+}
+
+/* ── Stats Panel (top-left) ── */
+.stats-panel {
+  position: absolute;
+  top: 16px;
+  left: 16px;
+  padding: 18px 20px;
+  max-width: 280px;
+  min-width: 240px;
+  pointer-events: auto;
+  animation: fadeIn 0.5s ease-out;
+}
+
+.stats-panel__title {
+  font-family: 'Inter', sans-serif;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 2px;
+  color: #505060;
+  margin: 0 0 14px 0;
+  padding-bottom: 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.stat-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin-bottom: 10px;
+}
+
+.stat-row:last-child {
+  margin-bottom: 0;
+}
+
+.stat-label {
+  font-family: 'Inter', sans-serif;
+  color: #707080;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  line-height: 1.2;
+}
+
+.stat-value {
+  font-family: 'JetBrains Mono', monospace;
+  color: #00e5ff;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.stat-value--warning {
+  color: #ff6b35;
+}
+
+.stat-value--good {
+  color: #22c55e;
+}
+
+.stat-unit {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  color: #505060;
+  margin-left: 3px;
+  font-weight: 400;
+}
+
+.stat-sub {
+  font-family: 'Inter', sans-serif;
+  font-size: 9px;
+  color: #505060;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  margin-top: 2px;
+}
+
+/* ── Speed History Chart ── */
+.speed-history-chart {
+  width: 100%;
+  height: 40px;
+  background: rgba(255, 255, 255, 0.02);
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  overflow: hidden;
+  position: relative;
+}
+
+.chart-placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  color: #505060;
+}
+
+/* Live Operations Panel */
+.live-ops-panel {
+  position: absolute;
+  left: 16px;
+  bottom: 16px;
+  width: 292px;
+  padding: 14px;
+  pointer-events: auto;
+  animation: fadeIn 0.5s ease-out 0.15s both;
+}
+
+.live-ops-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.live-ops-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: #e0e0e8;
+  text-transform: uppercase;
+  letter-spacing: 1.4px;
+}
+
+.live-ops-subtitle {
+  margin: 4px 0 0;
+  color: #707080;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.live-ops-badge {
+  border-radius: 16px;
+  padding: 4px 8px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  border: 1px solid transparent;
+}
+
+.live-ops-badge--normal {
+  color: #22c55e;
+  background: rgba(34, 197, 94, 0.12);
+  border-color: rgba(34, 197, 94, 0.25);
+}
+
+.live-ops-badge--elevated {
+  color: #ffaa00;
+  background: rgba(255, 170, 0, 0.12);
+  border-color: rgba(255, 170, 0, 0.25);
+}
+
+.live-ops-badge--critical {
+  color: #ff5050;
+  background: rgba(255, 80, 80, 0.12);
+  border-color: rgba(255, 80, 80, 0.25);
+}
+
+.live-ops-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.live-ops-metric {
+  min-width: 0;
+  padding: 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.live-ops-label {
+  display: block;
+  color: #505060;
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.7px;
+  margin-bottom: 4px;
+}
+
+.live-ops-metric strong {
+  display: block;
+  overflow: hidden;
+  color: #d0d0e0;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.live-ops-weather {
+  display: grid;
+  grid-template-columns: 0.7fr 1fr 0.8fr 0.8fr;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  color: #a0a0b0;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+}
+
+.live-ops-weather strong {
+  color: #00e5ff;
+  font-size: 18px;
+}
+
+.live-ops-plan {
+  margin-bottom: 12px;
+}
+
+.live-ops-plan p {
+  margin: 0 0 8px;
+  color: #c8c8d6;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.live-ops-plan div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.live-ops-plan span {
+  padding: 4px 7px;
+  border-radius: 12px;
+  color: #90e0ef;
+  background: rgba(0, 229, 255, 0.08);
+  border: 1px solid rgba(0, 229, 255, 0.15);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+}
+
+.live-ops-incidents {
+  margin-bottom: 12px;
+}
+
+.live-ops-section-title {
+  display: flex;
+  justify-content: space-between;
+  color: #707080;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  margin-bottom: 7px;
+}
+
+.live-ops-section-title strong {
+  color: #e0e0e8;
+  font-family: 'JetBrains Mono', monospace;
+}
+
+.incident-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 8px;
+  border-left: 3px solid #ffaa00;
+  background: rgba(255, 255, 255, 0.035);
+  border-radius: 6px;
+  margin-bottom: 6px;
+}
+
+.incident-row--high {
+  border-left-color: #ff5050;
+}
+
+.incident-row--medium {
+  border-left-color: #ffaa00;
+}
+
+.incident-row span {
+  color: #e0e0e8;
+  font-size: 11px;
+}
+
+.incident-row small,
+.incident-empty {
+  color: #707080;
+  font-size: 10px;
+}
+
+.live-ops-controls {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.mode-chip {
+  height: 30px;
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.05);
+  color: #a0a0b0;
+  cursor: pointer;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  transition: all 0.2s ease;
+}
+
+.mode-chip:hover:not(:disabled),
+.mode-chip--active {
+  color: #00e5ff;
+  border-color: rgba(0, 229, 255, 0.55);
+  background: rgba(0, 229, 255, 0.12);
+}
+
+.mode-chip:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
+.replay-slider {
+  -webkit-appearance: none;
+  width: 100%;
+  height: 4px;
+  margin-top: 10px;
+  background: rgba(255, 255, 255, 0.1);
+  border-radius: 2px;
+  outline: none;
+}
+
+.replay-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #00e5ff;
+  cursor: pointer;
+}
+
+/* ── Health Bar ── */
+.health-bar {
+  width: 100%;
+  height: 6px;
+  background: rgba(255, 255, 255, 0.06);
+  border-radius: 3px;
+  overflow: hidden;
+  margin-top: 6px;
+  margin-bottom: 4px;
+}
+
+.health-bar__fill {
+  height: 100%;
+  border-radius: 3px;
+  transition: width 0.8s ease, background-color 0.8s ease;
+}
+
+/* ── Control Panel (top-right) ── */
+.control-panel {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  pointer-events: auto;
+  animation: fadeIn 0.5s ease-out 0.1s both;
+}
+
+.control-buttons {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* ── Timeline Scrubber ── */
+.timeline-scrubber {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.timeline-header {
+  display: flex;
+  justify-content: space-between;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  color: #a0a0b0;
+  text-transform: uppercase;
+}
+
+.time-slider {
+  -webkit-appearance: none;
+  width: 100%;
+  height: 4px;
+  background: rgba(255, 255, 255, 0.1);
+  border-radius: 2px;
+  outline: none;
+}
+
+.time-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #00e5ff;
+  cursor: pointer;
+  box-shadow: 0 0 8px rgba(0, 229, 255, 0.5);
+  transition: transform 0.1s;
+}
+
+.time-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.2);
+}
+
+.timeline-labels {
+  display: flex;
+  justify-content: space-between;
+  font-family: 'Inter', sans-serif;
+  font-size: 9px;
+  color: #505060;
+}
+
+/* ── Toggle Buttons ── */
+.toggle-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: 20px;
+  padding: 8px 16px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #a0a0b0;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.25s ease;
+  white-space: nowrap;
+  outline: none;
+  user-select: none;
+}
+
+.toggle-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.2);
+  color: #d0d0e0;
+}
+
+.toggle-btn--active {
+  background: rgba(0, 229, 255, 0.15);
+  border-color: #00e5ff;
+  color: #00e5ff;
+  box-shadow: 0 0 12px rgba(0, 229, 255, 0.2);
+}
+
+.toggle-btn--active:hover {
+  background: rgba(0, 229, 255, 0.22);
+  border-color: #00e5ff;
+  color: #00e5ff;
+}
+
+/* ── Data Mode Toggle ── */
+.data-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.data-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  transition: background-color 0.3s ease, box-shadow 0.3s ease;
+}
+
+.data-dot--live {
+  background: #22c55e;
+  box-shadow: 0 0 8px rgba(34, 197, 94, 0.5);
+}
+
+.data-dot--demo {
+  background: #ff6b35;
+  box-shadow: 0 0 8px rgba(255, 107, 53, 0.4);
+}
+
+/* ── Junction Panel (centered modal) ── */
+.junction-panel-backdrop {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+  animation: fadeIn 0.3s ease-out;
+}
+
+.junction-panel {
+  max-width: 420px;
+  width: 90%;
+  padding: 24px;
+  position: relative;
+  animation: slideUp 0.35s ease-out;
+}
+
+.junction-panel__header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 20px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.junction-panel__title {
+  font-family: 'Inter', sans-serif;
+  font-size: 14px;
+  font-weight: 600;
+  color: #e0e0e8;
+  letter-spacing: 0.5px;
+}
+
+.junction-panel__close {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #707080;
+  font-size: 16px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.2s ease;
+  line-height: 1;
+}
+
+.junction-panel__close:hover {
+  background: rgba(255, 80, 80, 0.15);
+  border-color: rgba(255, 80, 80, 0.3);
+  color: #ff5050;
+}
+
+.junction-section {
+  margin-bottom: 16px;
+}
+
+.junction-section:last-child {
+  margin-bottom: 0;
+}
+
+.junction-section__label {
+  font-family: 'Inter', sans-serif;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 1.2px;
+  color: #505060;
+  margin-bottom: 8px;
+}
+
+/* ── Speed Comparison Bars ── */
+.speed-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.speed-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.speed-bar-label {
+  font-family: 'Inter', sans-serif;
+  font-size: 10px;
+  color: #707080;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  width: 65px;
+  flex-shrink: 0;
+}
+
+.speed-bar-track {
+  flex: 1;
+  height: 8px;
+  background: rgba(255, 255, 255, 0.06);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.speed-bar-fill {
+  height: 100%;
+  border-radius: 4px;
+  transition: width 0.8s ease;
+}
+
+.speed-bar-fill--current {
+  background: linear-gradient(90deg, #ff6b35, #ffaa00);
+}
+
+.speed-bar-fill--freeflow {
+  background: linear-gradient(90deg, #22c55e, #4ade80);
+}
+
+.speed-bar-value {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  color: #a0a0b0;
+  width: 50px;
+  text-align: right;
+  flex-shrink: 0;
+}
+
+/* ── Junction Stats Grid ── */
+.junction-stats-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.junction-stat {
+  padding: 10px 12px;
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.04);
+}
+
+.junction-stat__value {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 16px;
+  font-weight: 600;
+  color: #00e5ff;
+  line-height: 1;
+  margin-bottom: 4px;
+}
+
+.junction-stat__label {
+  font-family: 'Inter', sans-serif;
+  font-size: 9px;
+  color: #505060;
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+}
+
+/* ── Closure Badge ── */
+.closure-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 16px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.closure-badge--open {
+  background: rgba(34, 197, 94, 0.12);
+  color: #22c55e;
+  border: 1px solid rgba(34, 197, 94, 0.2);
+}
+
+.closure-badge--closed {
+  background: rgba(255, 80, 80, 0.12);
+  color: #ff5050;
+  border: 1px solid rgba(255, 80, 80, 0.2);
+}
+
+/* ── Demo Banner (bottom center) ── */
+.demo-banner {
+  position: absolute;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 8px 20px;
+  border-radius: 20px;
+  background: rgba(255, 107, 53, 0.12);
+  border: 1px solid rgba(255, 107, 53, 0.25);
+  color: #ff6b35;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  white-space: nowrap;
+  pointer-events: auto;
+  animation: fadeIn 0.5s ease-out 0.3s both;
+}
+
+/* ── Separator ── */
+.stat-separator {
+  height: 1px;
+  background: rgba(255, 255, 255, 0.05);
+  margin: 10px 0;
+}
+
+/* ── Animations ── */
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes slideUp {
+  from {
+    opacity: 0;
+    transform: translateY(20px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+

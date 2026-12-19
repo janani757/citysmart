@@ -1,8 +1,11 @@
-/* ═══════════════════════════════════════════════════════════════
-   Global Zustand Store — single source of truth for app state
-   ═══════════════════════════════════════════════════════════════ */
+/* â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+   Global Zustand Store â€” single source of truth for app state
+   â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â• */
 
 import { create } from 'zustand';
+import { persist } from 'zustand/middleware';
+import { initialParkingLots, initialAssets } from '../phase4/infrastructureEngine';
+import { initialEnvironment } from '../phase5/environmentEngine';
 import DEMO_DATA from '../config/demoData';
 import {
   DEFAULT_ADAPTIVE_PLAN,
@@ -18,21 +21,66 @@ function appendSnapshot(history, snapshot) {
   return nextHistory;
 }
 
-const useStore = create((set, get) => ({
-  // ── Traffic Data ──
+const useStore = create(persist((set, get) => ({
+  // â”€â”€ Traffic Data â”€â”€
   trafficData: { ...DEMO_DATA },
   setTrafficData: (data) => set({ trafficData: data }),
 
-  // ── Data Mode ──
-  dataMode: import.meta.env.VITE_TOMTOM_KEY ? 'live' : 'demo', // 'live' | 'demo' | 'replay'
+  // â”€â”€ Data Mode â”€â”€
+  dataMode: 'live', // 'live' | 'demo' | 'replay'
   setDataMode: (mode) => set({ dataMode: mode }),
 
-  // ── Realtime Feeds ──
+  // â”€â”€ Realtime Feeds â”€â”€
   weatherData: { ...DEFAULT_WEATHER },
   setWeatherData: (weatherData) => set({ weatherData }),
 
   incidents: [],
   setIncidents: (incidents) => set({ incidents }),
+  // Shared Emergency Management state
+  emergencyVehicles: [
+    { id: "AMB-001", type: "AMBULANCE", name: "Ambulance 01", status: "AVAILABLE" },
+    { id: "AMB-002", type: "AMBULANCE", name: "Ambulance 02", status: "AVAILABLE" },
+    { id: "FIRE-001", type: "FIRE_TRUCK", name: "Fire Truck 01", status: "AVAILABLE" },
+    { id: "FIRE-002", type: "FIRE_TRUCK", name: "Fire Truck 02", status: "AVAILABLE" }
+  ],
+  emergencyIncidents: [],
+
+  setEmergencyVehicles: (value) => set((s) => ({
+    emergencyVehicles: typeof value === "function"
+      ? value(s.emergencyVehicles)
+      : value
+  })),
+
+  setEmergencyIncidents: (value) => set((s) => ({
+    emergencyIncidents: typeof value === "function"
+      ? value(s.emergencyIncidents)
+      : value
+  })),
+
+  // Shared Parking and Infrastructure state
+  parkingLots: initialParkingLots,
+  infrastructureAssets: initialAssets,
+
+  setParkingLots: (value) => set((s) => ({
+    parkingLots: typeof value === "function"
+      ? value(s.parkingLots)
+      : value
+  })),
+
+  setInfrastructureAssets: (value) => set((s) => ({
+    infrastructureAssets: typeof value === "function"
+      ? value(s.infrastructureAssets)
+      : value
+  })),
+
+  // Shared Environmental state
+  environmentAreas: initialEnvironment,
+
+  setEnvironmentAreas: (value) => set((s) => ({
+    environmentAreas: typeof value === "function"
+      ? value(s.environmentAreas)
+      : value
+  })),
 
   adaptivePlan: { ...DEFAULT_ADAPTIVE_PLAN },
   setAdaptivePlan: (adaptivePlan) => set({ adaptivePlan }),
@@ -40,7 +88,7 @@ const useStore = create((set, get) => ({
   realtimeStatus: {
     traffic: 'idle',
     weather: 'idle',
-    source: import.meta.env.VITE_TOMTOM_KEY ? 'live' : 'demo',
+    source: 'live',
     updatedAt: null,
     nextFetchAt: null,
     message: 'Waiting for feed',
@@ -95,7 +143,7 @@ const useStore = create((set, get) => ({
       };
     }),
 
-  // ── Visual Modes ──
+  // â”€â”€ Visual Modes â”€â”€
   nightMode: false,
   toggleNight: () => {
     const isNight = !get().nightMode;
@@ -118,7 +166,7 @@ const useStore = create((set, get) => ({
   setHologramMode: (val) => set({ hologramMode: val }),
   toggleHologram: () => set((s) => ({ hologramMode: !s.hologramMode })),
 
-  // ── Time of Day (0.0 to 24.0 hours) ──
+  // â”€â”€ Time of Day (0.0 to 24.0 hours) â”€â”€
   timeOfDay: 17.0, // default golden hour
   setTimeOfDay: (time) => {
     const isNight = time < 5.5 || time > 19.5;
@@ -128,7 +176,7 @@ const useStore = create((set, get) => ({
   timePlaying: false,
   toggleTimePlaying: () => set((s) => ({ timePlaying: !s.timePlaying })),
 
-  // ── POV Vehicle Tracking ──
+  // â”€â”€ POV Vehicle Tracking â”€â”€
   followingVehicle: null, // { type, index }
   setFollowingVehicle: (vehicle) => set({ followingVehicle: vehicle, cinematicMode: false, droneMode: false }),
   
@@ -136,7 +184,7 @@ const useStore = create((set, get) => ({
   trackedPos: { x: 0, y: 0, z: 0 },
   trackedTan: { x: 0, y: 0, z: 0 },
 
-  // ── Speed History (max 30 entries for line chart) ──
+  // â”€â”€ Speed History (max 30 entries for line chart) â”€â”€
   speedHistory: [],
   addSpeedHistoryEntry: (entry) => set((s) => {
     const newHistory = [...s.speedHistory, entry];
@@ -144,7 +192,7 @@ const useStore = create((set, get) => ({
     return { speedHistory: newHistory };
   }),
 
-  // ── Sim Speed ──
+  // â”€â”€ Sim Speed â”€â”€
   simSpeed: 1,
   cycleSimSpeed: () =>
     set((s) => {
@@ -153,12 +201,12 @@ const useStore = create((set, get) => ({
       return { simSpeed: speeds[(idx + 1) % speeds.length] };
     }),
 
-  // ── Junction Panel ──
+  // â”€â”€ Junction Panel â”€â”€
   showJunctionPanel: false,
   toggleJunctionPanel: () =>
     set((s) => ({ showJunctionPanel: !s.showJunctionPanel })),
 
-  // ── Simulation Stats (updated every frame by sim engine) ──
+  // â”€â”€ Simulation Stats (updated every frame by sim engine) â”€â”€
   simStats: {
     networkHealth: 49,
     avgFlow: 0,
@@ -170,7 +218,7 @@ const useStore = create((set, get) => ({
   },
   setSimStats: (stats) => set({ simStats: stats }),
 
-  // ── Congestion Factor (derived from traffic data) ──
+  // â”€â”€ Congestion Factor (derived from traffic data) â”€â”€
   getCongestionFactor: () => {
     const { trafficData, weatherData, incidents } = get();
     const baseCongestion = getCongestionRatio(trafficData);
@@ -182,6 +230,15 @@ const useStore = create((set, get) => ({
     );
     return Math.max(0.08, Math.min(1, baseCongestion * wetRoadPenalty * (1 - incidentPenalty)));
   },
+}), {
+  name: "citysmart-operations-v1",
+  version: 1,
+  partialize: (state) => ({
+    emergencyVehicles: state.emergencyVehicles,
+    emergencyIncidents: state.emergencyIncidents,
+    parkingLots: state.parkingLots,
+    infrastructureAssets: state.infrastructureAssets,
+    environmentAreas: state.environmentAreas
+  })
 }));
-
 export default useStore;
