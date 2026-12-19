@@ -1,82 +1,253 @@
-<<<<<<< HEAD
-# 3D Digital Twin Traffic Simulator — Connaught Place, New Delhi
+# CitySmart – 3D Smart City Digital Twin & Traffic Simulator
 
-A high-performance, stylized-realistic 3D digital-twin traffic simulator of Connaught Place (CP), New Delhi, built with **Vite + React + Three.js** (`@react-three/fiber`, `@react-three/drei`, and `@react-three/postprocessing`). 
+A 3D smart-city digital twin platform that visualizes and simulates urban traffic, vehicles, road networks, environmental conditions, and city infrastructure.
 
-It connects to live traffic speed data via the **TomTom Flow Segment API** (with automatic baked demo fallback if no key is provided) and estimates environmental/economic metrics such as fuel consumption and carbon emissions.
+CitySmart combines an interactive React-based 3D frontend with a FastAPI backend to provide traffic information, city data, and an AI-powered assistant.
 
----
+## 🚀 Live Demo
 
-## 🚀 Getting Started
+| Component | Link |
+|---|---|
+| Live Application | https://citysmart-qrcw.vercel.app |
+| Backend API | https://citysmart.onrender.com |
+| API Documentation | https://citysmart.onrender.com/docs |
+| GitHub Repository | https://github.com/janani757/citysmart |
+
+## ✨ Features
+
+- **3D City Digital Twin:** Interactive 3D visualization of Connaught Place, New Delhi.
+- **Traffic Simulation:** Simulated vehicles, road networks, traffic signals, and vehicle movement.
+- **Live Traffic Integration:** TomTom Traffic Flow API integration.
+- **Weather & Environment:** Weather and environmental information using Open-Meteo services.
+- **AI City Assistant:** AI-powered chat assistant using the Groq API.
+- **Parking & Infrastructure:** City parking and infrastructure information.
+- **Traffic Analytics:** Modelled fuel consumption and carbon emission estimates.
+- **Simulation Controls:** Night mode, rain simulation, cinematic camera, and simulation speed controls.
+- **Responsive Web Interface:** Interactive web application built with React.
+
+> **Data transparency:** Live API information is distinguished from simulated, sample, and modelled data. Parking and infrastructure information may include sample data; the simulator does not control real-world traffic signals.
+
+## 🛠️ Technology Stack
+
+### Frontend
+- React.js
+- Vite
+- Three.js
+- React Three Fiber
+- React Three Drei
+- Zustand
+- JavaScript
+
+### Backend
+- Python
+- FastAPI
+- Uvicorn
+- HTTPX
+- Python-dotenv
+
+### APIs & Services
+- TomTom Traffic Flow API
+- Open-Meteo API
+- Groq API
+
+### Deployment
+- Vercel – Frontend
+- Render – Backend
+- GitHub – Source Code Management
+
+## 🏗️ Architecture
+
+```text
+              USER
+               |
+               v
+       React + Vite Frontend
+               |
+               v
+        FastAPI Backend
+          /     |      \
+         /      |       \
+     TomTom  Open-Meteo  Groq
+    Traffic   Weather    AI Chat
+         \      |       /
+          \     |      /
+          CitySmart
+         Digital Twin
+```
+
+## 📂 Project Structure
+
+```text
+citysmart/
+│
+├── backend/
+│   ├── main.py
+│   ├── requirements.txt
+│   ├── live_city.py
+│   ├── city_records.py
+│   ├── city_platform.py
+│   ├── auth_api.py
+│   └── city_live_modules.py
+│
+├── src/
+│   ├── components/
+│   ├── services/
+│   ├── config/
+│   └── ...
+│
+├── public/
+├── package.json
+├── vite.config.js
+├── render.yaml
+└── vercel.json
+```
+
+## 💻 Local Installation
 
 ### Prerequisites
-Make sure you have [Node.js](https://nodejs.org/) installed (v18+ recommended).
 
-### Installation & Run
-1. **Install dependencies**:
-   ```bash
-   npm install
-   ```
-2. **Start the development server**:
-   ```bash
-   npm run dev
-   ```
-   This will automatically compile the project and open it in your default browser at `http://localhost:5173`.
+- Node.js 18+
+- Python 3.11+
+- Git
+
+### 1. Clone the Repository
+
+```bash
+git clone https://github.com/janani757/citysmart.git
+cd citysmart
+```
+
+### 2. Install Frontend Dependencies
+
+```bash
+npm install
+```
+
+### 3. Configure Frontend Environment
+
+Create a `.env.local` file in the project root:
+
+```env
+VITE_API_BASE_URL=http://127.0.0.1:8000
+```
+
+### 4. Configure Backend
+
+Open a terminal:
+
+```bash
+cd backend
+python -m venv venv
+```
+
+Activate the virtual environment on Windows:
+
+```powershell
+.\venv\Scripts\Activate.ps1
+```
+
+Install dependencies:
+
+```bash
+pip install -r requirements.txt
+```
+
+Configure the backend environment variables in the repository root `.env` file:
+
+```env
+TOMTOM_API_KEY=your_tomtom_api_key
+GROQ_API_KEY=your_groq_api_key
+CITY_AUTH_SECRET=your_secure_secret
+```
+
+### 5. Start the Backend
+
+From the `backend` directory:
+
+```bash
+uvicorn main:app --reload --host 127.0.0.1 --port 8000
+```
+
+Backend runs at:
+
+`http://127.0.0.1:8000`
+
+API documentation:
+
+`http://127.0.0.1:8000/docs`
+
+### 6. Start the Frontend
+
+Open another terminal in the project root:
+
+```bash
+npm run dev
+```
+
+Frontend runs at:
+
+`http://localhost:5173`
+
+## ☁️ Deployment
+
+### Frontend – Vercel
+
+- Connect the GitHub repository to Vercel.
+- Select Vite as the framework.
+- Set the build command to `npm run build`.
+- Set the output directory to `dist`.
+- Configure the environment variable:
+
+```env
+VITE_API_BASE_URL=https://citysmart.onrender.com
+```
+
+### Backend – Render
+
+The backend is deployed using the repository's `render.yaml` configuration.
+
+Environment variables:
+
+```env
+PYTHON_VERSION=3.11.9
+TOMTOM_API_KEY=your_tomtom_api_key
+GROQ_API_KEY=your_groq_api_key
+CITY_AUTH_SECRET=your_secure_secret
+CORS_ORIGINS=https://citysmart-qrcw.vercel.app
+```
+
+## 🔍 API Health Checks
+
+| Endpoint | Purpose |
+|---|---|
+| `/api/health` | Backend health status |
+| `/api/city/health` | City platform health |
+| `/docs` | Interactive API documentation |
+| `/openapi.json` | API schema |
+
+## 🔐 Security
+
+- API credentials are configured through environment variables.
+- Backend CORS is restricted to configured frontend origins.
+- Security response headers are enabled.
+- Chat endpoint includes basic per-process rate limiting.
+
+Never commit API keys or secret credentials to GitHub.
+
+## 📌 Project Information
+
+**Project Name:** CitySmart – 3D Smart City Digital Twin & Traffic Simulator
+
+**Category:** Full Stack Development / Smart City / 3D Simulation
+
+**Purpose:** To create an interactive digital representation of an urban environment that combines traffic simulation, external data integrations, environmental information, and AI-assisted city insights.
+
+## 👩‍💻 Author
+
+**Janani K**
+
+GitHub: https://github.com/janani757
 
 ---
 
-## 🔑 TomTom Live Traffic Integration
-
-To pull live speed data for Connaught Place:
-1. Create a free developer account at [developer.tomtom.com](https://developer.tomtom.com/).
-2. Retrieve your **Traffic Flow API key**.
-3. Create a `.env` file in the root directory:
-   ```bash
-   cp .env.example .env
-   ```
-4. Add your key:
-   ```env
-   VITE_TOMTOM_KEY=your_actual_tomtom_api_key_here
-   ```
-5. Restart the server (`npm run dev`).
-
-> [!TIP]
-> **Silently Handled Fallback**: If the `.env` file is missing or your API key is invalid, the simulator automatically drops back to a baked simulation mode and shows a warning banner at the bottom of the screen.
-
----
-
-## 🎨 Visual Features
-
-- **Stylized-Realistic CP Geometry**: Concentric circles (Inner, Middle, Outer ring roads) mapped to their real-world scale, divided by 8 radial spokes into wedge sectors. Includes the central park (Rajiv Chowk) with its iconic flagpole, pathways, central pulsing fountain, and perimeter hedges.
-- **Ivory White Arcades**: Signature neo-classical Georgian colonnades (A-F inner, G-P outer blocks) procedurally modeled with repeating columns, arched windows, and parapets.
-- **Cinematic Rendering**:
-  - **Lighting**: Soft PCF shadow map from a low-angle golden-hour sun, warm Hemisphere sky/ground bounce, and fog haze.
-  - **Post-Processing**: Depth of field focal blurring, contact shadows (N8AO), subtle bloom glowing on emissive meshes, vignette, and warm tone mapping.
-- **Alternative Modes**:
-  - 🌙 **Night View**: Transitions to nighttime, lighting up streetlights, activating yellow vehicle headlights (glow planes), and glowing warm shop windows.
-  - 🌧️ **Rain Simulation**: Darkens and increases the metallic reflectivity of roads (wet-look), animates 5,000 particle droplets, and shifts the lighting to overcast grey.
-  - 🎬 **Cinematic Camera**: Smoothly rotates the orbital camera around the junction at Street/Low-Aerial level.
-  - ⏩ **Sim-Speed Controls**: Toggle speed between `1×`, `10×`, and `60×`.
-
----
-
-## 🏎️ High-Performance Traffic Physics
-
-- **Hundreds of Vehicles (1,000–2,000)** rendered at **60 FPS** using standard `InstancedMesh` buffers (separated by car, auto-rickshaw, bus, and two-wheeler).
-- **Zero GC Overhead**: Pre-allocated math primitives inside the frame loop prevent frame drops and lag spikes.
-- **Intelligent Driving**:
-  - Pathing along 112 Catmull-Rom spline lanes.
-  - Signal compliance: vehicles slow down and queue behind red/yellow signals at CP's 16 intersection signal groups, then accelerate on green.
-  - Basic collision avoidance: vehicles match the speed of the leading vehicle to prevent overlapping.
-- **Emissions Estimations**: Idling vehicles drive estimated CO₂ (kg/hr) and fuel usage (L/hr) calculations displayed in the stats panel, labeled as "modelled estimates".
-
----
-
-## ⚙️ Custom Tuning & Configuration
-
-You can easily adjust the aesthetics or simulation settings in the configuration file:
-* **[src/config/constants.js](file:///e:/JARVIS/TWINCITY/src/config/constants.js)**: Modify bloom intensity, camera parameters, sun angles, vehicle speed limits, signal timers, and instance counts.
-=======
-# citysmart
-
->>>>>>> 9168bbf05b14ee10c8670fef9854f2ff725fa4f0
+⭐ If you find this project interesting, consider starring the repository.
