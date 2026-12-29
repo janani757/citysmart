@@ -12,6 +12,7 @@ CitySmart combines an interactive React-based 3D frontend with a FastAPI backend
 | Backend API | https://citysmart.onrender.com |
 | API Documentation | https://citysmart.onrender.com/docs |
 | GitHub Repository | https://github.com/janani757/citysmart |
+LIVE DEMO:https://youtu.be/fwMQNdkbWJw
 
 ## ✨ Features
 
